@@ -1,0 +1,128 @@
+
+$ rm -rf /root/measure && git clone -q --no-hardlinks /root/halo /root/measure && git -C /root/measure checkout -q work && git -C /root/measure log --oneline -2 && git -C /root/measure status --short | head && git -C /root/measure cat-file -e 71fadc48426797d70e9f69a90944587dd86d839a:scripts/benchmarks/reference/compare.py && echo kit-in-base
+29b871f1 Baseline of muse-glimmer-30b-sft-lora-1gpu at 71fadc48 on one B300
+b3ebe33a Restart on opt-meta: Muse Glimmer 30B LoRA SFT step time on one GPU
+kit-in-base
+
+[exit 0]
+[compare] scratch root /mnt/halo/reference (from --root)
+[compare] muse-glimmer-30b-sft-lora-1gpu: 72 measured launches, up to 36 largest-batch probes and 2 discarded warm-up launches, each a model load and 25 steps. A launch an earlier run of the same base, head and kit finished is read back.
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 base in /mnt/halo/kit/aa-71fadc48/max-batch/1024x1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 2 base in /mnt/halo/kit/aa-71fadc48/max-batch/1024x2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 4 base in /mnt/halo/kit/aa-71fadc48/max-batch/1024x4
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 8 base in /mnt/halo/kit/aa-71fadc48/max-batch/1024x8
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 16 base in /mnt/halo/kit/aa-71fadc48/max-batch/1024x16
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 32 base in /mnt/halo/kit/aa-71fadc48/max-batch/1024x32
+[compare] seq 1k, batch max: the base fits batch 32
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 1 base in /mnt/halo/kit/aa-71fadc48/max-batch/2048x1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 2 base in /mnt/halo/kit/aa-71fadc48/max-batch/2048x2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 4 base in /mnt/halo/kit/aa-71fadc48/max-batch/2048x4
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 8 base in /mnt/halo/kit/aa-71fadc48/max-batch/2048x8
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 16 base in /mnt/halo/kit/aa-71fadc48/max-batch/2048x16
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 32 base in /mnt/halo/kit/aa-71fadc48/max-batch/2048x32
+[compare] seq 2k, batch max: the base fits batch 16
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 1 base in /mnt/halo/kit/aa-71fadc48/max-batch/4096x1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 2 base in /mnt/halo/kit/aa-71fadc48/max-batch/4096x2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 4 base in /mnt/halo/kit/aa-71fadc48/max-batch/4096x4
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 8 base in /mnt/halo/kit/aa-71fadc48/max-batch/4096x8
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 16 base in /mnt/halo/kit/aa-71fadc48/max-batch/4096x16
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 12 base in /mnt/halo/kit/aa-71fadc48/max-batch/4096x12
+[compare] seq 4k, batch max: the base fits batch 12
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 1 base in /mnt/halo/kit/aa-71fadc48/max-batch/8192x1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 2 base in /mnt/halo/kit/aa-71fadc48/max-batch/8192x2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 4 base in /mnt/halo/kit/aa-71fadc48/max-batch/8192x4
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 8 base in /mnt/halo/kit/aa-71fadc48/max-batch/8192x8
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 6 base in /mnt/halo/kit/aa-71fadc48/max-batch/8192x6
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 7 base in /mnt/halo/kit/aa-71fadc48/max-batch/8192x7
+[compare] seq 8k, batch max: the base fits batch 7
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 1 base in /mnt/halo/kit/aa-71fadc48/max-batch/16384x1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 2 base in /mnt/halo/kit/aa-71fadc48/max-batch/16384x2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 4 base in /mnt/halo/kit/aa-71fadc48/max-batch/16384x4
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 3 base in /mnt/halo/kit/aa-71fadc48/max-batch/16384x3
+[compare] seq 16k, batch max: the base fits batch 3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 32k, batch 1 base in /mnt/halo/kit/aa-71fadc48/max-batch/32768x1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 32k, batch 2 base in /mnt/halo/kit/aa-71fadc48/max-batch/32768x2
+[compare] seq 32k, batch max: the base fits batch 1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 head in /mnt/halo/kit/aa-71fadc48/1024x1/warm-up-head
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 base in /mnt/halo/kit/aa-71fadc48/1024x1/warm-up-base
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 base in /mnt/halo/kit/aa-71fadc48/1024x1/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 head in /mnt/halo/kit/aa-71fadc48/1024x1/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 head in /mnt/halo/kit/aa-71fadc48/1024x1/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 base in /mnt/halo/kit/aa-71fadc48/1024x1/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 base in /mnt/halo/kit/aa-71fadc48/1024x1/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 head in /mnt/halo/kit/aa-71fadc48/1024x1/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 32 head in /mnt/halo/kit/aa-71fadc48/1024x32/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 32 base in /mnt/halo/kit/aa-71fadc48/1024x32/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 32 base in /mnt/halo/kit/aa-71fadc48/1024x32/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 32 head in /mnt/halo/kit/aa-71fadc48/1024x32/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 32 head in /mnt/halo/kit/aa-71fadc48/1024x32/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 32 base in /mnt/halo/kit/aa-71fadc48/1024x32/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 1 base in /mnt/halo/kit/aa-71fadc48/2048x1/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 1 head in /mnt/halo/kit/aa-71fadc48/2048x1/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 1 head in /mnt/halo/kit/aa-71fadc48/2048x1/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 1 base in /mnt/halo/kit/aa-71fadc48/2048x1/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 1 base in /mnt/halo/kit/aa-71fadc48/2048x1/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 1 head in /mnt/halo/kit/aa-71fadc48/2048x1/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 16 head in /mnt/halo/kit/aa-71fadc48/2048x16/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 16 base in /mnt/halo/kit/aa-71fadc48/2048x16/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 16 base in /mnt/halo/kit/aa-71fadc48/2048x16/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 16 head in /mnt/halo/kit/aa-71fadc48/2048x16/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 16 head in /mnt/halo/kit/aa-71fadc48/2048x16/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 16 base in /mnt/halo/kit/aa-71fadc48/2048x16/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 1 base in /mnt/halo/kit/aa-71fadc48/4096x1/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 1 head in /mnt/halo/kit/aa-71fadc48/4096x1/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 1 head in /mnt/halo/kit/aa-71fadc48/4096x1/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 1 base in /mnt/halo/kit/aa-71fadc48/4096x1/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 1 base in /mnt/halo/kit/aa-71fadc48/4096x1/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 1 head in /mnt/halo/kit/aa-71fadc48/4096x1/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 12 head in /mnt/halo/kit/aa-71fadc48/4096x12/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 12 base in /mnt/halo/kit/aa-71fadc48/4096x12/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 12 base in /mnt/halo/kit/aa-71fadc48/4096x12/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 12 head in /mnt/halo/kit/aa-71fadc48/4096x12/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 12 head in /mnt/halo/kit/aa-71fadc48/4096x12/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 12 base in /mnt/halo/kit/aa-71fadc48/4096x12/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 1 base in /mnt/halo/kit/aa-71fadc48/8192x1/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 1 head in /mnt/halo/kit/aa-71fadc48/8192x1/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 1 head in /mnt/halo/kit/aa-71fadc48/8192x1/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 1 base in /mnt/halo/kit/aa-71fadc48/8192x1/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 1 base in /mnt/halo/kit/aa-71fadc48/8192x1/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 1 head in /mnt/halo/kit/aa-71fadc48/8192x1/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 7 head in /mnt/halo/kit/aa-71fadc48/8192x7/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 7 base in /mnt/halo/kit/aa-71fadc48/8192x7/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 7 base in /mnt/halo/kit/aa-71fadc48/8192x7/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 7 head in /mnt/halo/kit/aa-71fadc48/8192x7/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 7 head in /mnt/halo/kit/aa-71fadc48/8192x7/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 7 base in /mnt/halo/kit/aa-71fadc48/8192x7/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 1 base in /mnt/halo/kit/aa-71fadc48/16384x1/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 1 head in /mnt/halo/kit/aa-71fadc48/16384x1/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 1 head in /mnt/halo/kit/aa-71fadc48/16384x1/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 1 base in /mnt/halo/kit/aa-71fadc48/16384x1/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 1 base in /mnt/halo/kit/aa-71fadc48/16384x1/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 1 head in /mnt/halo/kit/aa-71fadc48/16384x1/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 3 head in /mnt/halo/kit/aa-71fadc48/16384x3/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 3 base in /mnt/halo/kit/aa-71fadc48/16384x3/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 3 base in /mnt/halo/kit/aa-71fadc48/16384x3/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 3 head in /mnt/halo/kit/aa-71fadc48/16384x3/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 3 head in /mnt/halo/kit/aa-71fadc48/16384x3/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 3 base in /mnt/halo/kit/aa-71fadc48/16384x3/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 32k, batch 1 base in /mnt/halo/kit/aa-71fadc48/32768x1/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 32k, batch 1 head in /mnt/halo/kit/aa-71fadc48/32768x1/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 32k, batch 1 head in /mnt/halo/kit/aa-71fadc48/32768x1/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 32k, batch 1 base in /mnt/halo/kit/aa-71fadc48/32768x1/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 32k, batch 1 base in /mnt/halo/kit/aa-71fadc48/32768x1/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 32k, batch 1 head in /mnt/halo/kit/aa-71fadc48/32768x1/head-3
+muse-glimmer-30b-sft-lora-1gpu: base 71fadc484267, head 29b871f154d9
+point                    base tokens/s/GPU   head tokens/s/GPU  speedup  base GiB  head GiB  checks
+seq 1k, batch 1                    2,705.4             2,654.7    1.000      61.0      61.0  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok (within noise)
+seq 1k, batch 32                   4,605.6             4,601.7    1.000     165.9     165.9  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok (within noise)
+seq 2k, batch 1                    3,724.7             3,788.1    1.000      64.4      64.4  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok (within noise)
+seq 2k, batch 16                   4,578.6             4,573.5    1.000     165.9     165.9  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok (within noise)
+seq 4k, batch 1                    4,207.1             4,201.7    1.000      71.2      71.2  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok (within noise)
+seq 4k, batch 12                   4,522.6             4,521.0    1.000     220.0     220.0  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok (within noise)
+seq 8k, batch 1                    4,344.9             4,338.3    1.000      84.7      84.7  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok (within noise)
+seq 8k, batch 7                    4,449.9             4,448.6    1.000     247.1     247.1  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok (within noise)
+seq 16k, batch 1                   4,411.7             4,412.0    1.000     111.8     111.8  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok (within noise)
+seq 16k, batch 3                   4,388.8             4,398.9    1.000     220.0     220.0  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok (within noise)
+seq 32k, batch 1                   4,301.4             4,301.3    1.000     165.9     165.9  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok (within noise)
+gain (geometric mean over 11 of 11 points): 1.000 (+0.0%, 0 points outside noise)
+[compare] wrote /mnt/halo/kit/aa-71fadc48/result.json
