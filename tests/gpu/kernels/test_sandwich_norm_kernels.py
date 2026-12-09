@@ -15,12 +15,17 @@ from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
+from halo.kernels import fused_glu
 from halo.kernels import sandwich_norm as kernels
 from halo.kernels.sandwich_norm import centered_rms_norm, norm_residual, norm_residual_norm
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.models import kernel_warmups
 from halo.models.families import muse_glimmer as family
-from halo.models.families.muse_glimmer import patch_muse_glimmer_decoder_layer, warm_glimmer_norms
+from halo.models.families.muse_glimmer import (
+    patch_muse_glimmer_decoder_layer,
+    patch_muse_glimmer_mlp,
+    warm_glimmer_kernels,
+)
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
 from tests.common.tiny_models import TINY_MUSE_GLIMMER_FAMILY
@@ -196,7 +201,7 @@ def test_no_compile_after_the_warm_up_for_any_row_count():
         for hidden in (1100, 6656):
             _clear_kernel_caches()
             with knob("1"):
-                warm_glimmer_norms(_decoder_layers(hidden, dtype))
+                warm_glimmer_kernels(_decoder_layers(hidden, dtype))
             warm = _compiled_binaries()
             assert warm > 0, f"{dtype} H={hidden}: the warm-up compiled nothing"
             post, pre = _norm(hidden, POST_EPS, dtype, 1), _norm(hidden, EPS, dtype, 2)
@@ -327,7 +332,7 @@ def test_fsdp2_matches_a_plain_run(model):
 
 
 def test_finalizing_a_loaded_model_leaves_nothing_to_compile_in_a_step(model):
-    kernel_warmups.register_kernel_warmup(warm_glimmer_norms)
+    kernel_warmups.register_kernel_warmup(warm_glimmer_kernels)
     _clear_kernel_caches()
     with knob("1"):
         finalize_loaded_model(model)
@@ -337,9 +342,29 @@ def test_finalizing_a_loaded_model_leaves_nothing_to_compile_in_a_step(model):
     assert _compiled_binaries() == warm, f"{_compiled_binaries() - warm} binaries compiled after finalizing"
 
 
+def test_mlp_runs_the_fused_glu_and_matches_upstream():
+    """The MLP's ``silu(gate) * up`` on the fused GLU combine, against upstream's own forward, forward and backward."""
+    config = modeling_muse_glimmer.MuseGlimmerTextConfig(hidden_size=256, intermediate_size=1100, vocab_size=64)
+    torch.manual_seed(0)
+    mlp = modeling_muse_glimmer.MuseGlimmerTextMLP(config).cuda().float()
+    x = torch.randn(2, 37, 256, device="cuda")
+    results = []
+    for forward in (modeling_muse_glimmer.MuseGlimmerTextMLP.forward.__wrapped__, None):
+        module, inputs = copy.deepcopy(mlp), x.clone().requires_grad_()
+        with mock.patch.object(fused_glu, "_FusedGLU", wraps=fused_glu._FusedGLU) as fused:
+            out = forward(module, inputs) if forward is not None else module(inputs)
+        out.backward(torch.ones_like(out))
+        results.append((fused.apply.call_count, out.detach(), inputs.grad, module.down_proj.weight.grad))
+    (stock_calls, *stock), (calls, *patched) = results
+    assert stock_calls == 0 and calls == 1, f"the fused combine ran {calls} times, upstream's {stock_calls}"
+    worst = max(fro_rel_err(a, b) for a, b in zip(patched, stock, strict=True))
+    assert worst < 1e-5, f"{worst:.2e}"
+
+
 @gpu_test_main(exact_world_size=1, prefix="sandwich_norm_kernels", partial_state=False)
 def run(ctx) -> dict:
     patch_muse_glimmer_decoder_layer()
+    patch_muse_glimmer_mlp()
     checks: dict[str, bool] = {}
     for dtype in FLOORS:
         record_check(checks, f"matches_fp64[{dtype}]", lambda: test_kernels_match_fp64_no_worse_than_upstream(dtype))
@@ -348,6 +373,7 @@ def run(ctx) -> dict:
     record_check(checks, "repeatable", test_runs_repeat_bitwise)
     record_check(checks, "no_compile_after_warm_up", test_no_compile_after_the_warm_up_for_any_row_count)
     record_check(checks, "no_warm_up_compiles_in_a_step", test_a_removed_warm_up_is_caught_by_the_count)
+    record_check(checks, "mlp_fused_glu", test_mlp_runs_the_fused_glu_and_matches_upstream)
     model = _tiny_model()
     for kind in ("plain", "padded"):
         record_check(checks, f"model[{kind}]", lambda: test_model_matches_upstream(model, kind))

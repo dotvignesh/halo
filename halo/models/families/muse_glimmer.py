@@ -1,7 +1,8 @@
 """Muse Glimmer's norms on Triton kernels, behind ``HALO_GLIMMER_NORM_KERNELS``: a decoder layer's four sandwich norms
 and two residual adds as three kernels a direction (``halo/kernels/sandwich_norm.py``), and its attention's per-head
 q/k norm, query scale and rotary as one kernel per projection (``halo/kernels/qk_norm_rope.py``). Upstream's forwards are
-the reference and the fallback wherever the kernels cannot run, so the knob off runs their arithmetic."""
+the reference and the fallback wherever the kernels cannot run, so the knob off runs their arithmetic. The MLP's
+``act(gate) * up`` runs on the fused GLU kernel under ``HALO_FUSED_GLU``, as every other family's does."""
 
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from torch import nn
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.env import env_flag
+from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.qk_norm_rope import qk_norm_rope, warm_qk_norm_rope_kernels
 from halo.kernels.sandwich_norm import centered_rms_norm, norm_residual, norm_residual_norm, warm_sandwich_norm_kernels
 from halo.log import warn_once
@@ -25,6 +27,8 @@ logger = logging.getLogger(__name__)
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _FORWARD_ATTR = "_halo_glimmer_norm_kernels"
+# The MLP's fused combine, probed from its activation once per module.
+_GLU_ATTR = "_halo_glu_combine"
 _NORMS = ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm")
 # The reason of a call off CUDA or with no rows: expected, so never logged.
 _EXPECTED_FALLBACK = "off CUDA or empty input"
@@ -188,6 +192,34 @@ def patch_muse_glimmer_attention() -> None:
     patch_layer_forward(attention_cls, _build_attention_forward(attention_cls.forward))
 
 
+def _glu_combine(mlp: nn.Module) -> GluCombine | None:
+    if _GLU_ATTR not in mlp.__dict__:
+        mlp.__dict__[_GLU_ATTR] = resolve_fused_glu_mul(mlp.act_fn)
+    return mlp.__dict__[_GLU_ATTR]
+
+
+def _build_mlp_forward(original):
+    @functools.wraps(original)
+    def forward(self, x):
+        combine = _glu_combine(self)
+        if combine is None:
+            return original(self, x)
+        return self.down_proj(combine(self.gate_proj(x), self.up_proj(x)))
+
+    setattr(forward, _FORWARD_ATTR, True)
+    return forward
+
+
+def patch_muse_glimmer_mlp() -> None:
+    """Idempotent. Replace ``MuseGlimmerTextMLP.forward`` with one whose ``act(gate) * up`` runs on the fused GLU
+    combine where the activation is one the kernel computes exactly; a moved upstream signature raises."""
+    mlp_cls = modeling_muse_glimmer.MuseGlimmerTextMLP
+    if getattr(mlp_cls.forward, _FORWARD_ATTR, False):
+        return
+    verify_upstream_parameters(mlp_cls.forward, ("self", "x"), "patch_muse_glimmer_mlp")
+    patch_layer_forward(mlp_cls, _build_mlp_forward(mlp_cls.forward))
+
+
 def patch_muse_glimmer_decoder_layer() -> None:
     """Idempotent. Replace ``MuseGlimmerTextDecoderLayer.forward`` with the kernel forward that falls back to
     upstream's; a moved upstream signature raises."""
@@ -202,13 +234,30 @@ def patch_muse_glimmer_decoder_layer() -> None:
     patch_layer_forward(layer_cls, _build_forward(layer_cls.forward))
 
 
-def warm_glimmer_norms(model: nn.Module) -> None:
-    """Compile the norm kernels each CUDA decoder layer of ``model`` runs, at its width and in its norm weights' dtype,
-    which the loaders give the hidden states too, so no step compiles one. Rank-local, no collective; a no-op with the
-    knob off."""
-    if not uses_glimmer_norm_kernels() or not torch.cuda.is_available():
+def _warm_glu(layers: list[nn.Module]) -> None:
+    widths = {
+        (layer.input_layernorm.weight.device, layer.input_layernorm.weight.dtype, layer.mlp.intermediate_size)
+        for layer in layers
+        if _glu_combine(layer.mlp) is not None
+    }
+    for device, dtype, width in sorted(widths, key=str):
+        if device.type == "cuda":
+            gate, up = (torch.zeros(1, width, device=device, dtype=dtype, requires_grad=True) for _ in range(2))
+            out = GluCombine.silu()(gate, up)
+            torch.autograd.grad(out, (gate, up), torch.ones_like(out))
+
+
+def warm_glimmer_kernels(model: nn.Module) -> None:
+    """Compile the kernels each CUDA decoder layer of ``model`` runs, at its widths and in its norm weights' dtype,
+    which the loaders give the hidden states too, so no step compiles one. Rank-local, no collective; each kernel's
+    knob off skips its warm-up."""
+    if not torch.cuda.is_available():
         return
     layers = [m for m in model.modules() if isinstance(m, modeling_muse_glimmer.MuseGlimmerTextDecoderLayer)]
+    if fused_glu_enabled():
+        _warm_glu(layers)
+    if not uses_glimmer_norm_kernels():
+        return
     layouts = {
         (layer.input_layernorm.weight.device, layer.input_layernorm.weight.dtype, layer.hidden_size)
         for layer in layers
@@ -230,4 +279,5 @@ def apply_muse_glimmer_patches() -> None:
     """Idempotent."""
     patch_muse_glimmer_decoder_layer()
     patch_muse_glimmer_attention()
-    register_kernel_warmup(warm_glimmer_norms)
+    patch_muse_glimmer_mlp()
+    register_kernel_warmup(warm_glimmer_kernels)

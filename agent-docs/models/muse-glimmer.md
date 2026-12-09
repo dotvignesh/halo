@@ -83,7 +83,7 @@ Each computes in fp32 and stores where upstream stores: the norm's output in the
 and the sum before the next norm reads it. Each row is one program with no atomic, so a run repeats bitwise. The norm
 weights' gradient, when they train, is summed in fp32 over row slices. A layer whose norms carry a hook, a sharded
 weight, or a CPU or empty input runs upstream's forward, logging the first reason on rank 0. The kernels compile at
-model load at the layer's width (`warm_glimmer_norms`). `tests/gpu/kernels/test_sandwich_norm_kernels.py` holds them
+model load at the layer's width (`warm_glimmer_kernels`). `tests/gpu/kernels/test_sandwich_norm_kernels.py` holds them
 to an fp64 copy of upstream's norm, no worse than upstream's own error at the same dtype, and the tiny model to
 upstream's forward under LoRA, both checkpointing modes and FSDP2.
 
@@ -95,6 +95,10 @@ for every row. An attention with a KV cache, a sharded q or k projection, a hook
 two runs upstream's forward. Context parallelism replaces the attention module and keeps its own q/k path.
 `tests/gpu/kernels/test_qk_norm_rope_kernel.py` holds the kernel to an fp64 copy of upstream's arithmetic and the tiny
 model to upstream's forward under both checkpointing modes.
+
+The MLP's `silu(gate) * up` runs on Halo's [fused GLU](../optimization/liger-kernels.md) combine, which other families reach
+through their Liger role and which `use_liger_kernel: false` would turn off here; `HALO_FUSED_GLU=0` takes the eager
+form.
 
 ## Status
 
