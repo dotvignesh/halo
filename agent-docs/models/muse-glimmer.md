@@ -64,6 +64,29 @@ Both pinned engines register `MuseGlimmerForConditionalGeneration`, and Halo's s
 | `examples/grpo/online/muse_glimmer/online-grpo-muse-glimmer-30b-gsm8k-smoke.yaml` | Online GRPO | FSDP2 + vLLM |
 | `examples/grpo/environmental/muse_glimmer/{vllm,sglang}/muse-glimmer-30b-exam-qa-full.yaml` | Environmental GRPO (not validated) | FSDP2 + vLLM or SGLang |
 
+## Sandwich-norm kernels
+
+Upstream's `MuseGlimmerTextCenteredRMSNorm` casts the hidden states to fp32, then squares, averages, adds eps, takes
+the reciprocal root, multiplies by `1 + w` and casts back, each a separate kernel and a full pass over the row. A
+decoder layer runs four of them and two residual adds, three times a step under checkpointing (forward, recompute,
+backward).
+
+`halo/models/families/muse_glimmer.py` replaces the decoder layer's forward, behind `HALO_GLIMMER_NORM_KERNELS` (on
+by default), with three Triton kernels of `halo/kernels/sandwich_norm.py` a direction:
+
+- the input norm;
+- the boundary between attention and MLP: the post-attention norm, the residual add and the pre-MLP norm in one pass,
+  returning the new residual and the MLP's input;
+- the post-MLP norm and the residual add.
+
+Each computes in fp32 and stores where upstream stores: the norm's output in the hidden states' dtype before the add,
+and the sum before the next norm reads it. Each row is one program with no atomic, so a run repeats bitwise. The norm
+weights' gradient, when they train, is summed in fp32 over row slices. A layer whose norms carry a hook, a sharded
+weight, or a CPU or empty input runs upstream's forward, logging the first reason on rank 0. The kernels compile at
+model load at the layer's width (`warm_glimmer_norms`). `tests/gpu/kernels/test_sandwich_norm_kernels.py` holds them
+to an fp64 copy of upstream's norm, no worse than upstream's own error at the same dtype, and the tiny model to
+upstream's forward under LoRA, both checkpointing modes and FSDP2.
+
 ## Status
 
 Each recipe below ran once on one 8× B300 node with the Halo 1.3.0 Blackwell image, for 20 steps (`--max_steps=20`), on FA4, the kernel Halo picks for the family there. The SFT runs used the shipped files, the LoRA one at `gradient_accumulation_steps` 4. The preference, reward, classification and offline GRPO recipes ran on 4 GPUs, though their launch lines say 8, with the dataset path changed to a local copy. Classification read a stand-in set of chosen and rejected Skywork replies, as MAGE was not on the node. Tokens per second per GPU is the attended tokens over the trainer's runtime, the first step's kernel compile included. Peak is the highest `nvidia-smi` reading per GPU, sampled every 2 s. Every gradient norm was finite.
