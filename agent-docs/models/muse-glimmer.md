@@ -87,6 +87,15 @@ model load at the layer's width (`warm_glimmer_norms`). `tests/gpu/kernels/test_
 to an fp64 copy of upstream's norm, no worse than upstream's own error at the same dtype, and the tiny model to
 upstream's forward under LoRA, both checkpointing modes and FSDP2.
 
+The same knob runs the attention's q/k path on one kernel per projection (`halo/kernels/qk_norm_rope.py`): the
+weightless per-head norm, the query's `qk_scale_factor` and, on a RoPE layer, the rotary over the whole head, where
+upstream launches about fifteen kernels a projection. It rounds to the input's dtype after the norm, after the scale
+and after each of `x * cos`, `rotate_half(x) * sin` and their sum, as upstream does, and takes cos and sin of batch 1
+for every row. An attention with a KV cache, a sharded q or k projection, a hooked norm or a head_dim off a power of
+two runs upstream's forward. Context parallelism replaces the attention module and keeps its own q/k path.
+`tests/gpu/kernels/test_qk_norm_rope_kernel.py` holds the kernel to an fp64 copy of upstream's arithmetic and the tiny
+model to upstream's forward under both checkpointing modes.
+
 ## Status
 
 Each recipe below ran once on one 8× B300 node with the Halo 1.3.0 Blackwell image, for 20 steps (`--max_steps=20`), on FA4, the kernel Halo picks for the family there. The SFT runs used the shipped files, the LoRA one at `gradient_accumulation_steps` 4. The preference, reward, classification and offline GRPO recipes ran on 4 GPUs, though their launch lines say 8, with the dataset path changed to a local copy. Classification read a stand-in set of chosen and rejected Skywork replies, as MAGE was not on the node. Tokens per second per GPU is the attended tokens over the trainer's runtime, the first step's kernel compile included. Peak is the highest `nvidia-smi` reading per GPU, sampled every 2 s. Every gradient norm was finite.

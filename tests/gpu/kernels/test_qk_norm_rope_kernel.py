@@ -1,0 +1,191 @@
+#!/usr/bin/env python
+"""The q/k norm-and-rotary kernel against an fp64 copy of Muse Glimmer's weightless norm, query scale and
+``apply_rotary_pos_emb``, forward and backward, with and without the scale and the rotary, then the tiny Glimmer model
+with the kernels on and off under both checkpointing modes, and the kernel's compile count."""
+
+import contextlib
+import copy
+import os
+from unittest import mock
+
+import torch
+from transformers.models.muse_glimmer import modeling_muse_glimmer
+
+from halo.kernels import qk_norm_rope as kernels
+from halo.kernels.qk_norm_rope import qk_norm_rope, warm_qk_norm_rope_kernels
+from halo.models.families import muse_glimmer as family
+from halo.models.families.muse_glimmer import apply_muse_glimmer_patches
+from tests.common.harness import gpu_test_main, record_check
+from tests.common.numerics import fro_rel_err
+from tests.common.tiny_models import TINY_MUSE_GLIMMER_FAMILY
+
+KNOB = "HALO_GLIMMER_NORM_KERNELS"
+FLOORS = {torch.float32: 2e-6, torch.bfloat16: 2e-3, torch.float16: 5e-4}
+STOCK_ERROR_RATIO = 1.5
+CONTROL_MARGIN = 10.0
+SCALE = 3.87
+EPS = 1e-6
+# (heads, head_dim): the release's query and key heads, and a count off a power of two.
+HEADS = ((32, 128), (2, 128), (5, 64))
+TOKENS = ((1, 1), (2, 37), (1, 513))
+MODEL_FP32_LOSS_TOL = 1e-5
+MODEL_FP32_GRAD_TOL = 1e-4
+
+
+@contextlib.contextmanager
+def knob(value: str):
+    previous = os.environ.get(KNOB)
+    os.environ[KNOB] = value
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(KNOB)
+        else:
+            os.environ[KNOB] = previous
+
+
+def _eager(x, scale, cos, sin):
+    """Upstream's arithmetic, on ``[batch, tokens, heads, head_dim]`` as the kernel takes it."""
+    norm = modeling_muse_glimmer.MuseGlimmerRMSNorm(eps=EPS, with_scale=False)
+    out = norm(x.transpose(1, 2))
+    if scale is not None:
+        out = out * scale
+    if cos is not None:
+        out, _ = modeling_muse_glimmer.apply_rotary_pos_emb(out, out, cos, sin)
+    return out.transpose(1, 2)
+
+
+def _rotary(batch: int, tokens: int, head_dim: int, dtype: torch.dtype):
+    positions = torch.arange(tokens, device="cuda").expand(batch, tokens) + 7
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, head_dim, 2, device="cuda").float() / head_dim))
+    emb = torch.cat([positions[..., None] * inv_freq] * 2, dim=-1)
+    return emb.cos().to(dtype), emb.sin().to(dtype)
+
+
+def _vjp(fn, x, scale, cos, sin):
+    x = x.detach().clone().requires_grad_()
+    out = fn(x, scale, cos, sin)
+    cotangent = torch.randn(out.shape, generator=torch.Generator(device="cuda").manual_seed(1), device="cuda")
+    out.backward(cotangent.to(out.dtype))
+    return out.detach(), x.grad
+
+
+def _fused(x, scale, cos, sin):
+    return qk_norm_rope(x, EPS, scale, cos, sin)
+
+
+def _worst(candidate, reference) -> float:
+    return max(fro_rel_err(t, r) for t, r in zip(candidate, reference, strict=True) if r.norm() > 0)
+
+
+def _case(heads, head_dim, tokens, dtype, scaled, rotary):
+    generator = torch.Generator(device="cuda").manual_seed(heads * head_dim)
+    x = (torch.randn(*tokens, heads, head_dim, generator=generator, device="cuda") * 3).to(dtype)
+    x[0, 0, 0] = 0  # A head of zeros, whose norm is eps alone.
+    # ``broadcast``: one cos and sin for every row, as transformers builds them without position ids.
+    rotary_batch = 1 if rotary == "broadcast" else tokens[0]
+    cos, sin = _rotary(rotary_batch, tokens[1], head_dim, dtype) if rotary else (None, None)
+    scale = SCALE if scaled else None
+    reference = _vjp(_eager, x.double(), scale, *(None if t is None else t.double() for t in (cos, sin)))
+    stock = _vjp(_eager, x, scale, cos, sin)
+    fused = _vjp(_fused, x, scale, cos, sin)
+    return _worst(fused, reference), _worst(stock, reference), (x, scale, cos, sin, reference)
+
+
+def test_kernel_matches_fp64_no_worse_than_upstream(dtype):
+    for heads, head_dim in HEADS:
+        for tokens in TOKENS:
+            for scaled in (True, False):
+                for rotary in (True, "broadcast", False):
+                    fused, stock, _ = _case(heads, head_dim, tokens, dtype, scaled, rotary)
+                    bound = max(FLOORS[dtype], STOCK_ERROR_RATIO * stock)
+                    label = f"H={heads} D={head_dim} tokens={tokens} scale={scaled} rope={rotary} {dtype}"
+                    assert fused <= bound, f"{label}: {fused:.2e} > {bound:.2e}"
+
+
+def test_negative_controls_fail_the_comparison():
+    fused, stock, (x, scale, cos, sin, reference) = _case(32, 128, (2, 37), torch.bfloat16, True, True)
+    bound = max(FLOORS[torch.bfloat16], STOCK_ERROR_RATIO * stock)
+    assert fused <= bound
+    swapped = _worst(_vjp(_fused, x, scale, sin, cos), reference)
+    assert swapped > CONTROL_MARGIN * bound, f"swapped cos and sin scored {swapped:.2e} against {bound:.2e}"
+    unscaled = _worst(_vjp(_fused, x, None, cos, sin), reference)
+    assert unscaled > CONTROL_MARGIN * bound, f"a dropped scale scored {unscaled:.2e} against {bound:.2e}"
+
+
+def test_runs_repeat_bitwise():
+    _, _, (x, scale, cos, sin, _) = _case(32, 128, (1, 513), torch.bfloat16, True, True)
+    first, second = _vjp(_fused, x, scale, cos, sin), _vjp(_fused, x, scale, cos, sin)
+    assert all(torch.equal(a, b) for a, b in zip(first, second, strict=True))
+
+
+def _compiled_binaries() -> int:
+    device = torch.cuda.current_device()
+    return sum(len(fn.device_caches[device][0]) for fn in (kernels._fwd_kernel, kernels._bwd_kernel))
+
+
+def test_no_compile_after_the_warm_up_for_any_token_count():
+    for fn in (kernels._fwd_kernel, kernels._bwd_kernel):
+        fn.device_caches.clear()
+    warm_qk_norm_rope_kernels(torch.device("cuda"), torch.bfloat16, (32, 2), 128)
+    warm = _compiled_binaries()
+    assert warm > 0, "the warm-up compiled nothing"
+    for tokens in ((1, 1), (1, 512), (3, 513), (1, 4096)):
+        for heads in (32, 2):
+            for scaled in (True, False):
+                for rotary in (True, "broadcast", False):
+                    x = torch.randn(*tokens, heads, 128, device="cuda").bfloat16()
+                    batch = 1 if rotary == "broadcast" else tokens[0]
+                    cos, sin = _rotary(batch, tokens[1], 128, torch.bfloat16) if rotary else (None, None)
+                    _vjp(_fused, x, SCALE if scaled else None, cos, sin)
+    assert _compiled_binaries() == warm, f"{_compiled_binaries() - warm} binaries compiled after the warm-up"
+
+
+def _loss_and_grads(model, mode: str, *, recomputed: bool = False):
+    model.zero_grad()
+    ids = torch.randint(2, 1024, (2, 48), generator=torch.Generator().manual_seed(1)).cuda()
+    with knob(mode), mock.patch.object(family, "qk_norm_rope", wraps=qk_norm_rope) as fused:
+        loss = model(input_ids=ids, labels=ids, use_cache=False).loss
+        loss.backward()
+    layers = sum(isinstance(m, modeling_muse_glimmer.MuseGlimmerTextDecoderLayer) for m in model.modules())
+    expected = 2 * layers * (2 if recomputed else 1) if mode == "1" else 0
+    assert fused.call_count == expected, f"{fused.call_count} of {expected} q/k projections ran the kernel"
+    return loss.item(), {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+
+
+def test_model_matches_upstream(model, reentrant):
+    if reentrant is not None:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
+        model.train()
+    try:
+        stock_loss, stock = _loss_and_grads(model, "0")
+        loss, grads = _loss_and_grads(model, "1", recomputed=reentrant is not None)
+    finally:
+        if reentrant is not None:
+            model.gradient_checkpointing_disable()
+    assert abs(loss - stock_loss) <= MODEL_FP32_LOSS_TOL * abs(stock_loss), (loss, stock_loss)
+    worst = max(fro_rel_err(grads[n], g) for n, g in stock.items() if g.norm() > 0)
+    assert worst < MODEL_FP32_GRAD_TOL, f"reentrant={reentrant}: {worst:.2e}"
+
+
+@gpu_test_main(exact_world_size=1, prefix="qk_norm_rope_kernel", partial_state=False)
+def run(ctx) -> dict:
+    apply_muse_glimmer_patches()
+    checks: dict[str, bool] = {}
+    for dtype in FLOORS:
+        record_check(checks, f"matches_fp64[{dtype}]", lambda: test_kernel_matches_fp64_no_worse_than_upstream(dtype))
+    record_check(checks, "negative_controls", test_negative_controls_fail_the_comparison)
+    record_check(checks, "repeatable", test_runs_repeat_bitwise)
+    record_check(checks, "no_compile_after_warm_up", test_no_compile_after_the_warm_up_for_any_token_count)
+    torch.manual_seed(0)
+    model = copy.deepcopy(TINY_MUSE_GLIMMER_FAMILY.build({})).cuda().float()
+    for reentrant in (None, True, False):
+        record_check(
+            checks, f"model[checkpointing={reentrant}]", lambda: test_model_matches_upstream(model, reentrant)
+        )
+    return {"checks": checks}
+
+
+if __name__ == "__main__":
+    run()
