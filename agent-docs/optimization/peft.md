@@ -334,6 +334,20 @@ fused path to an fp64 copy, no worse than PEFT's own error, at a power-of-two an
 draws PEFT's masks, and that a backward which drops no mask fails; and holds the tiny Glimmer model to PEFT's forward
 under dropout and both checkpointing modes.
 
+## Cached module walks
+
+A LoRA wrap adds about ten modules per adapted linear (5,669 on Muse Glimmer 30B), and HF's trainer walks that tree
+three times a step while the GPU idles: `model.train()`, then `clip_grad_norm_` and `zero_grad` over
+`model.parameters()`. `halo/models/module_walks.py` gives `PeftModel` a `parameters()` and a `train()` over a flat
+list of its modules, cached on the model, behind `HALO_CACHED_MODULE_WALKS` (on by default). `parameters()` reads each
+module's parameters on every call, so FSDP2's swaps show, in the order and with the deduplication `nn.Module` gives.
+`train()` returns at once where every module is already in the requested mode and every module's class keeps
+`nn.Module`'s or transformers' `train()`; otherwise it runs `nn.Module.train`. The list is rebuilt after any module
+registration (a global hook counts them) or a change in any module's child count. On Glimmer's module tree the three
+walks took 9.3 ms a step on a laptop core and take 1.8 ms. `tests/cpu/peft/test_cached_module_walks.py` checks the
+walks against `nn.Module`'s across a changed tree, a swapped parameter, a deep copy and a class whose `train()` acts
+on every call.
+
 ## Measured cost
 
 Both tables measured on the Blackwell image, Halo 1.1.0 or earlier.

@@ -50,6 +50,7 @@ from halo.models.hyper_connections import apply_hyper_connection_patches
 from halo.models.introspection.config_access import drop_toolkit_stamps, model_type_matches, narrow_to_text_config
 from halo.models.introspection.model_classes import auto_map_references, mapped_model_class
 from halo.models.lora_forward import patch_lora_linear_forward
+from halo.models.module_walks import patch_peft_model_module_walks
 from halo.models.moe.family_specs import find_moe_family_spec
 from halo.runtime.ranks import is_global_main_process
 
@@ -224,6 +225,8 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else every LoRA linear scales its adapter's output and adds it to the frozen GEMM's in separate passes, forward
     # and backward, three times a step under checkpointing.
     patch_lora_linear_forward()
+    # Else HF's trainer walks a LoRA model's whole module tree three times a step, recursively, with the GPU idle.
+    patch_peft_model_module_walks()
     # Else transformers' 0-dim max_seqlen tensor runs FA4's head_dim-256 varlen kernels on a variant the warm-up does
     # not compile, and a softcapped batch that unpads reaches its varlen kernels.
     if attn_implementation == "flash_attention_4":
