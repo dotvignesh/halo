@@ -314,6 +314,26 @@ the native expert adapters trainable again (`apply_expert_lora_trainability`) an
 an active adapter that trains holds, less the weights its variant keeps frozen, through PEFT's own `set_requires_grad`
 (`apply_cp_adapter_trainability`).
 
+## Fused LoRA linear
+
+PEFT's LoRA linear runs the frozen linear and the adapter as separate ops, scales the adapter's output by `lora_alpha
+/ r` and adds it to the linear's: two passes over the layer's output forward and two backward, three times a step
+under checkpointing, and about six autograd nodes per adapter. `halo/models/lora_forward.py` replaces
+`lora.Linear.forward` with one autograd function, behind `HALO_LORA_FUSED_LINEAR` (on by default). The frozen GEMM
+adds the adapter's output in its epilogue, with the scaling as its `beta` (`addmm_` in place, so no copy of the
+addend), and backward adds the frozen GEMM's input gradient onto the adapter's the same way. The output rounds once
+where PEFT rounds twice. The dropout is `native_dropout`, the kernel `F.dropout` runs on CUDA, drawn on the input in
+its own layout, so a seed draws PEFT's masks, and checkpointing's recompute draws them again. DoRA, a LoRA bias,
+several active adapters, a merged layer, `fan_in_fan_out`, a base linear with a bias or a trainable weight, a hooked
+or sharded linear, a dropout module other than `nn.Dropout` or `nn.Identity`, mixed dtypes, autocast to another dtype,
+extra forward arguments and a CPU input run PEFT's forward.
+
+On one B300, a Muse Glimmer 30B layer's seven adapters (r 64, dropout 0.05), forward and backward, ran 1.07x at 1,024
+tokens, 1.09x at 2,048, 1.08x at 4,096 and 1.05x at 16,384. `tests/gpu/models/test_lora_fused_linear.py` holds the
+fused path to an fp64 copy, no worse than PEFT's own error, at a power-of-two and another scaling; checks that a seed
+draws PEFT's masks, and that a backward which drops no mask fails; and holds the tiny Glimmer model to PEFT's forward
+under dropout and both checkpointing modes.
+
 ## Measured cost
 
 Both tables measured on the Blackwell image, Halo 1.1.0 or earlier.
