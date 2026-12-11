@@ -90,20 +90,22 @@ def test_fused_head_ce_matches_fp64_and_warm_up():
     ref_loss, _ = fused_head_ce(h, w, lbl, logit_scale=0.5, softcap=5.0)
     wrong_loss, _ = fused_head_ce(h, w, lbl, logit_scale=0.5, softcap=None)
     assert fro_rel_err(wrong_loss, ref_loss) > CONTROL_MARGIN * FLOORS[torch.bfloat16]
-    # Warm-up leaves zero compiles across row/vocab counts.
-    head_kernels._head_ce_fwd_bwd_kernel.device_caches.clear()
-    warm_fused_head_ce_kernels(torch.device("cuda"), torch.bfloat16, 4096, scaled=True, capped=True)
+    # A warm-up at the model's vocabulary leaves zero compiles across row counts and across vocabularies that share its
+    # divisibility by 16, the one property of the vocabulary the kernel specializes on.
     device = torch.cuda.current_device()
-    warm = len(head_kernels._head_ce_fwd_bwd_kernel.device_caches[device][0])
-    assert warm > 0
-    for rows, vocab in ((1, 128), (37, 4123), (256, 1024)):
-        th = torch.randn(1, rows, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-        tw = torch.randn(vocab, 64, device="cuda", dtype=torch.bfloat16)
-        tl = torch.randint(0, vocab, (1, rows), device="cuda")
-        loss, _ = fused_head_ce(th, tw, tl, logit_scale=0.196, softcap=20.0)
-        loss.backward()
-    now = len(head_kernels._head_ce_fwd_bwd_kernel.device_caches[device][0])
-    assert now == warm, f"{now - warm} fused_head_ce binaries compiled after warm-up"
+    for warm_vocab, vocabs in ((4096, (128, 4112, 1024)), (4123, (4123, 1001))):
+        head_kernels._head_ce_fwd_bwd_kernel.device_caches.clear()
+        warm_fused_head_ce_kernels(torch.device("cuda"), torch.bfloat16, warm_vocab, scaled=True, capped=True)
+        warm = len(head_kernels._head_ce_fwd_bwd_kernel.device_caches[device][0])
+        assert warm > 0
+        for rows, vocab in zip((1, 37, 256), vocabs, strict=False):
+            th = torch.randn(1, rows, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+            tw = torch.randn(vocab, 64, device="cuda", dtype=torch.bfloat16)
+            tl = torch.randint(0, vocab, (1, rows), device="cuda")
+            loss, _ = fused_head_ce(th, tw, tl, logit_scale=0.196, softcap=20.0)
+            loss.backward()
+        now = len(head_kernels._head_ce_fwd_bwd_kernel.device_caches[device][0])
+        assert now == warm, f"{now - warm} fused_head_ce binaries compiled after a warm-up at vocab {warm_vocab}"
 
 
 def _loss_and_grads(model, mode: str):
