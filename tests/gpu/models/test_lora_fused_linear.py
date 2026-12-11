@@ -1,7 +1,7 @@
 #!/usr/bin/env python
-"""The fused LoRA linear against an fp64 copy and PEFT's own forward, forward and backward, its dropout masks against
-PEFT's, the adapters it hands back to PEFT's forward, and the tiny Muse Glimmer model with LoRA, dropout and both
-checkpointing modes on and off the path."""
+"""The fused LoRA linear and the shared-input group against an fp64 copy and PEFT's own forward, forward and backward,
+their dropout masks against PEFT's, the adapters they hand back to PEFT's forward, and the tiny Muse Glimmer model with
+LoRA, dropout and both checkpointing modes on and off the path."""
 
 import contextlib
 import copy
@@ -13,12 +13,14 @@ from peft import LoraConfig, get_peft_model
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.models import lora_forward
+from halo.models.families.muse_glimmer import apply_muse_glimmer_patches
 from halo.models.lora_forward import patch_lora_linear_forward
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
 from tests.common.tiny_models import TINY_MUSE_GLIMMER_FAMILY
 
 KNOB = "HALO_LORA_FUSED_LINEAR"
+SHARED_KNOB = "HALO_LORA_SHARED_INPUT"
 # An output or gradient holds under this or ``STOCK_ERROR_RATIO`` times what PEFT's form loses at the same dtype
 # against fp64, whichever is larger.
 FLOORS = {torch.float32: 2e-6, torch.bfloat16: 2e-3}
@@ -31,22 +33,24 @@ ROWS = ((1, 1), (2, 37), (1, 513))
 ALPHA_RATIOS = (2, 1.5)
 MODEL_FP32_LOSS_TOL = 1e-5
 MODEL_FP32_GRAD_TOL = 1e-4
+# (in, the four outputs, rank): Muse Glimmer 30B's q, k, v and attention gate, and widths off a multiple of 8.
+SHARED_SHAPES = ((6656, (4096, 256, 256, 4096), 64), (300, (1100, 40, 40, 1100), 16))
 LORA_TARGETS = (
     r".*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
 )
 
 
 @contextlib.contextmanager
-def knob(value: str):
-    previous = os.environ.get(KNOB)
-    os.environ[KNOB] = value
+def knob(value: str, name: str = KNOB):
+    previous = os.environ.get(name)
+    os.environ[name] = value
     try:
         yield
     finally:
         if previous is None:
-            os.environ.pop(KNOB)
+            os.environ.pop(name)
         else:
-            os.environ[KNOB] = previous
+            os.environ[name] = previous
 
 
 def _adapted(
@@ -178,6 +182,96 @@ def test_negative_controls_fail_the_comparison():
     assert wrong > CONTROL_MARGIN * FLOORS[torch.bfloat16], f"a backward that drops no mask scored {wrong:.2e}"
 
 
+class _SharedInput(torch.nn.Module):
+    """Four bias-free linears over one input, the first three adapted, as an attention's q, k, v and gate."""
+
+    def __init__(self, fan_in: int, outs: tuple[int, ...]):
+        super().__init__()
+        self.q, self.k, self.v, self.g = (torch.nn.Linear(fan_in, out, bias=False) for out in outs)
+
+    def forward(self, x):
+        linears = (self.q, self.k, self.v, self.g)
+        projections = lora_forward.shared_input_linears(x, linears)
+        if projections is None:
+            projections = tuple(linear(x) for linear in linears)
+        return torch.cat(projections, dim=-1)
+
+
+def _shared(fan_in: int, outs: tuple[int, ...], rank: int, dtype: torch.dtype, **config) -> torch.nn.Module:
+    torch.manual_seed(fan_in)
+    alpha_ratio = config.pop("alpha_ratio", 2)
+    lora = LoraConfig(r=rank, lora_alpha=int(alpha_ratio * rank), target_modules=["q", "k", "v"], **config)
+    model = get_peft_model(_SharedInput(fan_in, outs), lora)
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if "lora_B" in name:
+                p.normal_(std=0.02)
+    return model.cuda().to(dtype)
+
+
+def _members(model) -> tuple[torch.nn.Module, ...]:
+    inner = model.base_model.model
+    return inner.q, inner.k, inner.v, inner.g
+
+
+def _grouped_vjp(model, x, shared: str, seed: int = 7):
+    with knob(shared, SHARED_KNOB):
+        return _vjp(model, x, "1", seed)
+
+
+def test_shared_input_matches_fp64_no_worse_than_separate(dtype):
+    for fan_in, outs, rank in SHARED_SHAPES:
+        for alpha_ratio in ALPHA_RATIOS:
+            model = _shared(fan_in, outs, rank, dtype, alpha_ratio=alpha_ratio)
+            for rows in ROWS:
+                x = _inputs(fan_in, rows, dtype)
+                with knob("1"), knob("1", SHARED_KNOB):
+                    assert lora_forward.shared_input_linears(x, _members(model)) is not None, "the group fell back"
+                reference = _vjp(copy.deepcopy(model).double(), x.double(), "0")
+                separate, grouped = _grouped_vjp(model, x, "0"), _grouped_vjp(model, x, "1")
+                bound = max(FLOORS[dtype], STOCK_ERROR_RATIO * _worst(separate, reference))
+                error = _worst(grouped, reference)
+                label = f"{fan_in}x{outs} r={rank} alpha/r={alpha_ratio} rows={rows} {dtype}"
+                assert error <= bound, f"{label}: {error:.2e} > {bound:.2e}"
+
+
+def test_shared_input_draws_the_same_masks():
+    """Under one seed the group's forward is the separate linears' bit for bit, and its gradients match theirs; a
+    backward that drops the later adapters' masks fails the comparison."""
+    # A rate high enough that a lost mask moves the gradient by a clear margin.
+    model = _shared(6656, (4096, 256, 256, 4096), 64, torch.float32, lora_dropout=0.3).train()
+    x = _inputs(6656, (2, 37), torch.float32)
+    separate, grouped = _grouped_vjp(model, x, "0", seed=11), _grouped_vjp(model, x, "1", seed=11)
+    assert torch.equal(grouped[0], separate[0]), "the group drew other masks"
+    assert _worst(grouped, separate) < 1e-5, f"{_worst(grouped, separate):.2e}"
+
+    def unmasked(self, tensor1, tensor2, value=1):
+        return self.add_(tensor1, alpha=value)
+
+    with mock.patch.object(torch.Tensor, "addcmul_", unmasked):
+        wrong = _worst(_grouped_vjp(model, x, "1", seed=11), separate)
+    assert wrong > CONTROL_MARGIN * FLOORS[torch.bfloat16], f"a backward that drops a mask scored {wrong:.2e}"
+
+
+def test_shared_input_takes_only_what_it_reproduces():
+    x = _inputs(300, (2, 37), torch.bfloat16)
+    with knob("1"), knob("1", SHARED_KNOB):
+        assert lora_forward.shared_input_linears(x, _members(_shared(300, (64, 8, 8, 64), 16, torch.bfloat16)))
+        hooked = _shared(300, (64, 8, 8, 64), 16, torch.bfloat16)
+        hooked.base_model.model.k.register_forward_hook(lambda *_: None)
+        trained = _shared(300, (64, 8, 8, 64), 16, torch.bfloat16)
+        trained.base_model.model.g.weight.requires_grad_(True)
+        for name, model in (("hooked adapter layer", hooked), ("trained plain weight", trained)):
+            assert lora_forward.shared_input_linears(x, _members(model)) is None, f"a {name} took the group"
+        plain = _members(_shared(300, (64, 8, 8, 64), 16, torch.bfloat16))
+        assert lora_forward.shared_input_linears(x.cpu(), plain) is None, "a CPU input took the group"
+        assert lora_forward.shared_input_linears(x.float(), plain) is None, "a mismatched dtype took the group"
+    with knob("0", SHARED_KNOB):
+        assert lora_forward.shared_input_linears(x, plain) is None
+    with knob("0"), knob("1", SHARED_KNOB):
+        assert lora_forward.shared_input_linears(x, plain) is None, "the group ran with the fused linear off"
+
+
 def _tiny_lora_model() -> torch.nn.Module:
     torch.manual_seed(0)
     model = TINY_MUSE_GLIMMER_FAMILY.build({}).cuda().float()
@@ -202,15 +296,16 @@ def _loss_and_grads(model, mode: str):
         return fused
 
     lora_forward._fused_adapter = counted
+    group = lora_forward._SharedInputLinears.apply
     try:
-        with knob(mode):
+        with knob(mode), mock.patch.object(lora_forward._SharedInputLinears, "apply", side_effect=group) as groups:
             torch.manual_seed(5)  # The adapters' dropout draws the same masks on both paths.
             loss = model(input_ids=ids, labels=ids, use_cache=False).loss
             loss.backward()
     finally:
         lora_forward._fused_adapter = original
     grads = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
-    return loss.item(), grads, calls
+    return loss.item(), grads, calls, groups.call_count
 
 
 def test_model_matches_peft(model, reentrant):
@@ -219,14 +314,18 @@ def test_model_matches_peft(model, reentrant):
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
         model.train()
     try:
-        stock_loss, stock, stock_calls = _loss_and_grads(model, "0")
-        loss, grads, calls = _loss_and_grads(model, "1")
+        stock_loss, stock, stock_calls, stock_groups = _loss_and_grads(model, "0")
+        loss, grads, calls, groups = _loss_and_grads(model, "1")
     finally:
         if reentrant is not None:
             model.gradient_checkpointing_disable()
-    assert stock_calls == 0
-    expected = adapters * (2 if reentrant is not None else 1)
+    assert stock_calls == 0 and stock_groups == 0
+    passes = 2 if reentrant is not None else 1
+    expected = adapters * passes
     assert calls == expected, f"{calls} of {expected} adapter calls took the fused path"
+    # Each decoder layer's attention (q, k, v, gate) and MLP (gate, up) inputs.
+    layers = sum(isinstance(m, modeling_muse_glimmer.MuseGlimmerTextDecoderLayer) for m in model.modules())
+    assert groups == 2 * layers * passes, f"{groups} of {2 * layers * passes} shared-input groups ran"
     assert abs(loss - stock_loss) <= MODEL_FP32_LOSS_TOL * abs(stock_loss), (loss, stock_loss)
     assert grads.keys() == stock.keys()
     worst = max(fro_rel_err(grads[n], g) for n, g in stock.items() if g.norm() > 0)
@@ -236,12 +335,19 @@ def test_model_matches_peft(model, reentrant):
 @gpu_test_main(exact_world_size=1, prefix="lora_fused_linear", partial_state=False)
 def run(ctx) -> dict:
     patch_lora_linear_forward()
+    apply_muse_glimmer_patches()
     checks: dict[str, bool] = {}
     for dtype in FLOORS:
         record_check(checks, f"matches_fp64[{dtype}]", lambda: test_matches_fp64_no_worse_than_peft(dtype))
     record_check(checks, "dropout_masks", test_dropout_draws_peft_masks)
     record_check(checks, "one_vanilla_adapter", test_the_path_takes_only_one_vanilla_adapter)
     record_check(checks, "negative_controls", test_negative_controls_fail_the_comparison)
+    for dtype in FLOORS:
+        record_check(
+            checks, f"shared_input_fp64[{dtype}]", lambda: test_shared_input_matches_fp64_no_worse_than_separate(dtype)
+        )
+    record_check(checks, "shared_input_masks", test_shared_input_draws_the_same_masks)
+    record_check(checks, "shared_input_refusals", test_shared_input_takes_only_what_it_reproduces)
     model = _tiny_lora_model()
     assert any(isinstance(m, modeling_muse_glimmer.MuseGlimmerTextDecoderLayer) for m in model.modules())
     for reentrant in (None, True, False):

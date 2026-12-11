@@ -22,6 +22,7 @@ from halo.log import warn_once
 from halo.models.attention.selection import flash_attention_deterministic, flash_kernel
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
+from halo.models.lora_forward import shared_input_linears
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
 
@@ -221,9 +222,16 @@ def _build_attention_forward(original):
         hidden_shape = (*input_shape, -1, self.head_dim)
         cos, sin = (None, None) if position_embeddings is None else position_embeddings
         eps = self.qk_norm.eps
-        query = qk_norm_rope(self.q_proj(hidden_states).view(hidden_shape), eps, self.qk_scale_factor, cos, sin)
-        key = qk_norm_rope(self.k_proj(hidden_states).view(hidden_shape), eps, None, cos, sin)
-        value = self.v_proj(hidden_states).view(hidden_shape)
+        # The gate joins q, k and v only where the attention between them draws no random numbers.
+        linears = (self.q_proj, self.k_proj, self.v_proj)
+        if not (self.training and self.attention_dropout > 0):
+            linears += (self.gate_proj,)
+        projections = shared_input_linears(hidden_states, linears)
+        if projections is None:
+            projections = tuple(linear(hidden_states) for linear in linears[:3])
+        query = qk_norm_rope(projections[0].view(hidden_shape), eps, self.qk_scale_factor, cos, sin)
+        key = qk_norm_rope(projections[1].view(hidden_shape), eps, None, cos, sin)
+        value = projections[2].view(hidden_shape)
         attn_output = _try_direct_fa4(self, query, key, value, attention_mask, kwargs)
         if attn_output is not None:
             attn_weights = None
@@ -243,7 +251,8 @@ def _build_attention_forward(original):
                 **kwargs,
             )
         attn_output = attn_output.reshape(*input_shape, -1)
-        attn_output = sigmoid_gate(attn_output, self.gate_proj(hidden_states))
+        gate = projections[3] if len(projections) == 4 else self.gate_proj(hidden_states)
+        attn_output = sigmoid_gate(attn_output, gate)
         return self.o_proj(attn_output), attn_weights
 
     setattr(forward, _FORWARD_ATTR, True)
@@ -276,7 +285,9 @@ def _build_mlp_forward(original):
         combine = _glu_combine(self)
         if combine is None:
             return original(self, x)
-        return self.down_proj(combine(self.gate_proj(x), self.up_proj(x)))
+        projections = shared_input_linears(x, (self.gate_proj, self.up_proj))
+        gate, up = projections if projections is not None else (self.gate_proj(x), self.up_proj(x))
+        return self.down_proj(combine(gate, up))
 
     setattr(forward, _FORWARD_ATTR, True)
     return forward

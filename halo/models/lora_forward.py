@@ -1,7 +1,7 @@
 """PEFT's LoRA linear as one autograd function, behind ``HALO_LORA_FUSED_LINEAR``: the frozen GEMM adds the scaled
-adapter output in its epilogue, forward and backward, and the dropout draws PEFT's masks. Anything but one vanilla,
-unmerged, active adapter over a plain, frozen, bias-free linear, with a plain dropout and one dtype that any autocast
-keeps, runs PEFT's forward."""
+adapter output in its epilogue, forward and backward, and the dropout draws PEFT's masks. Linears reading one input run
+as one function that sums its gradient in place (``HALO_LORA_SHARED_INPUT``). Anything but one vanilla, unmerged, active
+adapter over a plain, frozen, bias-free linear, with a plain dropout and one dtype any autocast keeps, runs PEFT's."""
 
 from __future__ import annotations
 
@@ -123,6 +123,114 @@ class _LoraLinear(torch.autograd.Function):
                 )
             grad_x = grad_x.addmm_(grad_rows, weight).view(ctx.x_shape)
         return grad_x, None, grad_a, grad_b, None, None
+
+
+def uses_lora_shared_input() -> bool:
+    """Read per call, so a test or an A/B toggles without reinstalling."""
+    return env_flag("HALO_LORA_SHARED_INPUT", True)
+
+
+class _SharedInputLinears(torch.autograd.Function):
+    """Frozen linears reading one ``x``, each ``x @ weight.T`` plus, where it holds an adapter, ``scaling * dropout(x)
+    @ lora_a.T @ lora_b.T``, with ``x``'s gradient accumulated in one buffer. ``plan`` holds ``(adapted, scaling, p)``
+    per linear and ``tensors`` its ``weight`` and, where adapted, ``lora_a`` and ``lora_b``."""
+
+    @staticmethod
+    def forward(ctx, x, plan, *tensors):
+        rows = x.reshape(-1, x.shape[-1])
+        outputs, activations, cursor = [], [], 0
+        for adapted, scaling, p in plan:
+            weight = tensors[cursor]
+            if adapted:
+                lora_a, lora_b = tensors[cursor + 1], tensors[cursor + 2]
+                # Drawn in the group's order, as the linears called one after another draw them.
+                dropped, mask = torch.native_dropout(x, p, True) if p else (x, None)
+                dropped = dropped.reshape(rows.shape)
+                hidden = torch.mm(dropped, lora_a.t())
+                out = torch.mm(hidden, lora_b.t()).addmm_(rows, weight.t(), beta=scaling)
+                activations += [dropped, mask, hidden]
+            else:
+                out = torch.mm(rows, weight.t())
+            cursor += 3 if adapted else 1
+            outputs.append(out.view(*x.shape[:-1], out.shape[-1]))
+        ctx.save_for_backward(*tensors, *activations)
+        ctx.plan, ctx.x_shape, ctx.count = plan, x.shape, len(tensors)
+        return tuple(outputs)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, *grad_outputs):
+        # Read once: a non-reentrant checkpoint unpacks each saved tensor a single time.
+        saved = ctx.saved_tensors
+        tensors, activations = saved[: ctx.count], saved[ctx.count :]
+        grads: list[torch.Tensor | None] = [None] * ctx.count
+        grad_x = None
+        cursor = 0
+        for (adapted, scaling, p), grad_out in zip(ctx.plan, grad_outputs, strict=True):
+            weight = tensors[cursor]
+            grad_rows = grad_out.reshape(-1, grad_out.shape[-1])
+            if adapted:
+                lora_a, lora_b = tensors[cursor + 1], tensors[cursor + 2]
+                dropped, mask, hidden = activations[:3]
+                activations = activations[3:]
+                grad_hidden = hidden.new_empty(hidden.shape).addmm_(grad_rows, lora_b, beta=0, alpha=scaling)
+                if ctx.needs_input_grad[2 + cursor + 1]:
+                    grads[cursor + 1] = torch.mm(grad_hidden.t(), dropped)
+                if ctx.needs_input_grad[2 + cursor + 2]:
+                    grads[cursor + 2] = lora_b.new_empty(lora_b.shape).addmm_(
+                        grad_rows.t(), hidden, beta=0, alpha=scaling
+                    )
+                if ctx.needs_input_grad[0]:
+                    through = torch.mm(grad_hidden, lora_a)
+                    if mask is not None:
+                        mask = mask.reshape(through.shape)
+                    # The first adapter's masked gradient starts the buffer; each later one lands in it in one pass.
+                    if grad_x is None:
+                        grad_x = (
+                            through
+                            if mask is None
+                            else torch.ops.aten.native_dropout_backward(through, mask, 1 / (1 - p))
+                        )
+                    elif mask is None:
+                        grad_x.add_(through)
+                    else:
+                        grad_x.addcmul_(through, mask, value=1 / (1 - p))
+                    grad_x.addmm_(grad_rows, weight)
+            elif ctx.needs_input_grad[0]:
+                grad_x = torch.mm(grad_rows, weight) if grad_x is None else grad_x.addmm_(grad_rows, weight)
+            cursor += 3 if adapted else 1
+        return None if grad_x is None else grad_x.view(ctx.x_shape), None, *grads
+
+
+def _shared_input_member(module: nn.Module, x: torch.Tensor) -> tuple | None:
+    """``(adapted, scaling, p)`` and the tensors one linear adds to a shared-input group, or ``None`` where the group
+    cannot reproduce its forward: a LoRA layer the fused path takes, hook-free, or a plain frozen linear."""
+    if isinstance(module, lora_layer.Linear):
+        call = None if _has_hooks(module) else _fused_adapter(module, x)
+        if call is None:
+            return None
+        return (True, call.scaling, call.p), (call.weight, call.lora_a, call.lora_b)
+    if _plain_linear(module) and not module.weight.requires_grad and module.weight.dtype == x.dtype:
+        return (False, 1.0, 0.0), (module.weight,)
+    return None
+
+
+def shared_input_linears(x: torch.Tensor, linears: tuple[nn.Module, ...]) -> tuple[torch.Tensor, ...] | None:
+    """Each of ``linears`` applied to ``x`` in order, as one autograd function whose backward sums ``x``'s gradient in
+    place instead of in autograd's separate adds, behind ``HALO_LORA_SHARED_INPUT``. ``None`` unless every linear is a
+    LoRA layer the fused path takes or a plain frozen linear; the caller then calls each one."""
+    if not uses_lora_shared_input() or not x.is_cuda or x.numel() == 0:
+        return None
+    if torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") != x.dtype:
+        return None
+    plan, tensors = [], []
+    for module in linears:
+        member = _shared_input_member(module, x)
+        if member is None:
+            return None
+        plan.append(member[0])
+        tensors += member[1]
+    return _SharedInputLinears.apply(x, tuple(plan), *tensors)
 
 
 def _build_forward(original):

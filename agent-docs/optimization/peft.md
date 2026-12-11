@@ -335,6 +335,20 @@ fused path to an fp64 copy, no worse than PEFT's own error, at a power-of-two an
 draws PEFT's masks, and that a backward which drops no mask fails; and holds the tiny Glimmer model to PEFT's forward
 under dropout and both checkpointing modes.
 
+### Linears that share an input
+
+Where several linears read one tensor, as Muse Glimmer's q, k, v and attention gate read the normed hidden states and
+its MLP's gate and up projections read theirs, autograd sums their input gradients with a separate full-width add per
+extra reader: 208 adds a step on Muse Glimmer 30B, about 1% of a 4,096-token step. `shared_input_linears` in
+`halo/models/lora_forward.py`, behind `HALO_LORA_SHARED_INPUT` (on by default), runs such a group as one autograd
+function. It draws each adapter's dropout mask in the group's order, as the linears called one after another draw them,
+and its backward accumulates the input gradient in one buffer: each frozen GEMM adds in place and each later adapter's
+masked gradient lands with one `addcmul_`. Each member must be a LoRA layer the fused path takes, with no hook on the
+layer, or a plain, frozen, bias-free linear; otherwise the caller calls each linear. Muse Glimmer keeps the attention
+gate out of the group where attention dropout is on, since its draws would then fall between the gate's and q, k
+and v's. The GPU test holds the group to fp64 no worse than the separate linears, checks that its forward is theirs
+bit for bit under dropout, and that a backward which drops a later adapter's mask fails.
+
 ## Cached module walks
 
 A LoRA wrap adds about ten modules per adapted linear (5,669 on Muse Glimmer 30B), and HF's trainer walks that tree
