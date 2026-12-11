@@ -1,8 +1,7 @@
-"""Muse Glimmer's norms on Triton kernels, behind ``HALO_GLIMMER_NORM_KERNELS``: a decoder layer's four sandwich norms
-and two residual adds as three kernels a direction (``halo/kernels/sandwich_norm.py``), and its attention's per-head
-q/k norm, query scale and rotary as one kernel per projection (``halo/kernels/qk_norm_rope.py``). Upstream's forwards are
-the reference and the fallback wherever the kernels cannot run, so the knob off runs their arithmetic. The MLP's
-``act(gate) * up`` runs on the fused GLU kernel under ``HALO_FUSED_GLU``, as every other family's does."""
+"""Muse Glimmer's decoder on Halo's kernels: the sandwich norms, the attention's q/k norm-rotary and output gate under
+``HALO_GLIMMER_NORM_KERNELS``, one-document attention on FA4's dense kernel under ``HALO_GLIMMER_DENSE_FA4``, the MLP on
+the fused GLU, and the training head on a chunked fused cross-entropy under ``HALO_GLIMMER_FUSED_HEAD``. Upstream's
+forwards are the reference and the fallback wherever a kernel cannot run."""
 
 from __future__ import annotations
 
@@ -41,6 +40,11 @@ _warned_fallbacks: set[str] = set()
 def uses_glimmer_norm_kernels() -> bool:
     """Read per call, so a test or an A/B toggles without reinstalling."""
     return env_flag("HALO_GLIMMER_NORM_KERNELS", True)
+
+
+def uses_glimmer_fused_head() -> bool:
+    """Read per call, so a test or an A/B toggles without reinstalling."""
+    return env_flag("HALO_GLIMMER_FUSED_HEAD", True)
 
 
 def uses_glimmer_dense_fa4() -> bool:
@@ -302,30 +306,31 @@ def patch_muse_glimmer_decoder_layer() -> None:
     patch_layer_forward(layer_cls, _build_forward(layer_cls.forward))
 
 
-def _head_reason(model: nn.Module, hidden_states: torch.Tensor, labels, logits_to_keep) -> str | None:
-    """Why the fused head CE cannot run this forward, or ``None``."""
-    if not model.training or labels is None or logits_to_keep != 0:
+def _head_reason(model: nn.Module, labels, logits_to_keep, kwargs: dict) -> str | None:
+    """Why the fused head cannot serve this forward, or ``None``; decided before the decoder runs, off the head."""
+    if (
+        not uses_glimmer_fused_head()
+        or not model.training
+        or labels is None
+        or logits_to_keep != 0
+        or kwargs.get("return_dict") is False
+        or kwargs.get("skip_logits") is False
+    ):
         return _EXPECTED_FALLBACK
     head = model.lm_head
     if type(head) is not nn.Linear or head.bias is not None or _has_hooks(head):
         return "an lm_head that is not a plain, bias-free, hook-free nn.Linear"
     if type(head.weight) is not nn.Parameter:
         return "an lm_head weight that is not a plain tensor, as sharded DTensors are"
-    if (
-        getattr(model, "loss_function", None)
-        is not modeling_muse_glimmer.MuseGlimmerForConditionalGeneration.loss_function
-    ):
-        # Bound method comparison via __func__ below; keep plain ForCausalLMLoss only.
-        bound = getattr(model, "loss_function", None)
-        if getattr(bound, "__name__", None) != "ForCausalLMLoss":
-            return "a custom loss_function"
-    return _tensor_reason(hidden_states)
+    if getattr(model.loss_function, "__name__", None) != "ForCausalLMLoss":
+        return "a custom loss_function"
+    return _tensor_reason(head.weight)
 
 
-def is_head_ce_fusable(model: nn.Module, hidden_states: torch.Tensor, labels, logits_to_keep) -> bool:
+def is_head_ce_fusable(model: nn.Module, labels, logits_to_keep, kwargs: dict) -> bool:
     """Whether ``MuseGlimmerForConditionalGeneration.forward`` runs its ``lm_head``, scale, softcap and cross-entropy on
     the chunked fused kernel over unmasked labels without materializing ``[tokens, vocab]`` logits."""
-    return _fusable(_head_reason(model, hidden_states, labels, logits_to_keep), "causal LM head")
+    return _fusable(_head_reason(model, labels, logits_to_keep, kwargs), "causal LM head")
 
 
 def _build_conditional_generation_forward(original):
@@ -347,76 +352,33 @@ def _build_conditional_generation_forward(original):
         mm_encoder_outputs=None,
         **kwargs,
     ):
-        if (
-            labels is None
-            or not self.training
-            or logits_to_keep != 0
-            or not uses_glimmer_norm_kernels()
-            or kwargs.get("return_dict") is False
-            or kwargs.get("skip_logits") is False
-        ):
-            return original(
-                self,
-                input_ids=input_ids,
-                pixel_values=pixel_values,
-                image_grid_thw=image_grid_thw,
-                pixel_values_videos=pixel_values_videos,
-                video_grid_thw=video_grid_thw,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                cache=cache,
-                inputs_embeds=inputs_embeds,
-                labels=labels,
-                use_cache=use_cache,
-                logits_to_keep=logits_to_keep,
-                mm_encoder_outputs=mm_encoder_outputs,
-                **kwargs,
-            )
-        outputs = self.model(
-            input_ids=input_ids,
-            pixel_values=pixel_values,
-            image_grid_thw=image_grid_thw,
-            pixel_values_videos=pixel_values_videos,
-            video_grid_thw=video_grid_thw,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            cache=cache,
-            inputs_embeds=inputs_embeds,
-            use_cache=use_cache,
-            mm_encoder_outputs=mm_encoder_outputs,
-            **kwargs,
-        )
+        inputs = {
+            "input_ids": input_ids,
+            "pixel_values": pixel_values,
+            "image_grid_thw": image_grid_thw,
+            "pixel_values_videos": pixel_values_videos,
+            "video_grid_thw": video_grid_thw,
+            "attention_mask": attention_mask,
+            "position_ids": position_ids,
+            "cache": cache,
+            "inputs_embeds": inputs_embeds,
+            "use_cache": use_cache,
+            "mm_encoder_outputs": mm_encoder_outputs,
+        }
+        if not is_head_ce_fusable(self, labels, logits_to_keep, kwargs):
+            return original(self, **inputs, labels=labels, logits_to_keep=logits_to_keep, **kwargs)
+        outputs = self.model(**inputs, **kwargs)
         hidden_states = outputs.last_hidden_state
-        if not is_head_ce_fusable(self, hidden_states, labels, logits_to_keep):
-            logits = self.lm_head(hidden_states)
-            logits = logits * self.config.text_config.output_multiplier
-            logits = logits / self.config.text_config.final_logit_softcapping
-            logits = torch.tanh(logits)
-            logits = logits * self.config.text_config.final_logit_softcapping
-            loss = self.loss_function(logits, labels, self.config.text_config.vocab_size, **kwargs)
-            return modeling_muse_glimmer.MuseGlimmerCausalLMOutputWithPast(
-                loss=loss,
-                logits=logits,
-                cache=outputs.cache,
-                hidden_states=outputs.hidden_states,
-                attentions=outputs.attentions,
-                image_outputs=outputs.image_outputs,
-                video_outputs=outputs.video_outputs,
-            )
-
         shift_labels = kwargs.get("shift_labels")
         if shift_labels is None:
-            shift_hidden = hidden_states[:, :-1, :]
-            shift_labels = labels[:, 1:]
-        else:
-            shift_hidden = hidden_states
-        text_cfg = self.config.text_config
+            hidden_states, shift_labels = hidden_states[:, :-1, :], labels[:, 1:]
+        text_config = self.config.text_config
         loss, token_accuracy = fused_head_ce(
-            shift_hidden,
+            hidden_states,
             self.lm_head.weight,
             shift_labels,
-            logit_scale=text_cfg.output_multiplier,
-            softcap=text_cfg.final_logit_softcapping,
+            logit_scale=text_config.output_multiplier,
+            softcap=text_config.final_logit_softcapping,
             ignore_index=kwargs.get("ignore_index", -100),
             num_items_in_batch=kwargs.get("num_items_in_batch"),
         )
@@ -429,6 +391,7 @@ def _build_conditional_generation_forward(original):
             image_outputs=outputs.image_outputs,
             video_outputs=outputs.video_outputs,
         )
+        # Where SFT's metric reads the accuracy when the forward returns no logits, as under Liger's fused loss.
         result["token_accuracy"] = token_accuracy
         return result
 

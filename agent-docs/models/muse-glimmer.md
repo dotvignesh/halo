@@ -87,18 +87,24 @@ model load at the layer's width (`warm_glimmer_kernels`). `tests/gpu/kernels/tes
 to an fp64 copy of upstream's norm, no worse than upstream's own error at the same dtype, and the tiny model to
 upstream's forward under LoRA, both checkpointing modes and FSDP2.
 
-The same knob runs the attention's q/k path on one kernel per projection (`halo/kernels/qk_norm_rope.py`) — loading
-each head's halves once in registers for the weightless per-head norm, the query's `qk_scale_factor` and, on a RoPE
-layer, the rotary over the whole head — its attention output gate `attn_output * sigmoid(gate)` on one kernel
-(`halo/kernels/sigmoid_gate.py`), and `MuseGlimmerForConditionalGeneration.forward`'s training head (when logits are not
-requested) on a chunked fused linear + scale + softcap + cross-entropy + token-accuracy kernel
-(`halo/kernels/fused_head_ce.py`) that skips `-100` target positions without materializing `[tokens, vocab]` logits.
-Each rounds to the input's dtype where upstream rounds, and the rotary takes cos and sin of batch 1 for every row. An
+The same knob runs the attention's q/k path on one kernel per projection (`halo/kernels/qk_norm_rope.py`), loading each
+head's halves once for the weightless per-head norm, the query's `qk_scale_factor` and, on a RoPE layer, the rotary over
+the whole head, and its output gate `attn_output * sigmoid(gate)` on one kernel (`halo/kernels/sigmoid_gate.py`). Each
+rounds to the input's dtype where upstream rounds, and the rotary takes cos and sin of batch 1 for every row. An
 attention with a KV cache, a sharded q or k projection, a hooked norm or a head_dim off a power of two runs upstream's
-forward; a sharded, hooked or biased `lm_head`, or an eval/logits call, runs upstream's head. Context parallelism
-replaces the attention module and keeps its own q/k path. `tests/gpu/kernels/test_qk_norm_rope_kernel.py` holds the
-kernels to an fp64 copy of upstream's arithmetic and the tiny model to upstream's forward under both checkpointing
-modes.
+forward. Context parallelism replaces the attention module and keeps its own q/k path.
+`tests/gpu/kernels/test_qk_norm_rope_kernel.py` and `tests/gpu/kernels/test_sigmoid_gate_kernel.py` hold the kernels to
+an fp64 copy of upstream's arithmetic, and the first holds the tiny model to upstream's forward under both
+checkpointing modes.
+
+`MuseGlimmerForConditionalGeneration.forward`'s training head runs on a chunked fused linear, scale, softcap,
+cross-entropy and token-accuracy kernel (`halo/kernels/fused_head_ce.py`), behind `HALO_GLIMMER_FUSED_HEAD` (on by
+default). It projects only the positions whose label is not `-100`, in chunks, and never builds the `[tokens, vocab]`
+logits: on the release, the 8,192 x 7 reference point's peak fell from 247 to 117 GiB. The forward returns no logits and
+the accuracy as `token_accuracy`, as Liger's fused loss does, so SFT logs `mean_token_accuracy` and no `entropy` on this
+path. An eval call, a call for logits, a hooked, biased or sharded `lm_head` or a custom loss function runs upstream's
+forward. `tests/gpu/kernels/test_fused_head_ce_kernel.py` holds the kernel to fp64, no worse than the eager form, and
+the tiny model to upstream's head under both checkpointing modes.
 
 On FA4, an attention call whose row holds one document calls FA4's dense kernel directly, behind
 `HALO_GLIMMER_DENSE_FA4` (on by default): an unpadded batch with no `cu_seq_lens`, or one row whose `cu_seq_lens` is the
