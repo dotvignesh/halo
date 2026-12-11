@@ -24,22 +24,29 @@ _IDEMPOTENT_TRAINS = (nn.Module.train, PreTrainedModel.train)
 _registrations = 0
 
 
+def _count_registration(module: nn.Module, name: str, submodule: nn.Module | None) -> None:
+    global _registrations
+    # Only a registration on a module that already belongs to a cached tree can change that tree; transient
+    # containers (such as ``ModuleList.__getitem__`` slicing ``self.layers[:n]`` during forward) are ignored.
+    if _TRACKED_ATTR in module.__dict__:
+        _registrations += 1
+
+
+_TRACKED_ATTR = "_halo_module_walk_tracked"
+
+
 @dataclass
 class _ModuleWalk:
     registrations: int
     children: int
     modules: list[nn.Module]
+    param_modules: list[nn.Module]
     idempotent_train: bool
 
 
 def uses_cached_module_walks() -> bool:
     """Read per call, so a test or an A/B toggles without reinstalling."""
     return env_flag("HALO_CACHED_MODULE_WALKS", True)
-
-
-def _count_registration(module: nn.Module, name: str, submodule: nn.Module | None) -> None:
-    global _registrations
-    _registrations += 1
 
 
 def _children(modules: list[nn.Module]) -> int:
@@ -51,8 +58,11 @@ def _walk(root: nn.Module) -> _ModuleWalk:
     walk = root.__dict__.get(_CACHE_ATTR)
     if walk is None or walk.registrations != _registrations or walk.children != _children(walk.modules):
         modules = list(nn.Module.modules(root))
+        for module in modules:
+            module.__dict__[_TRACKED_ATTR] = True
+        param_modules = [module for module in modules if module._parameters]
         idempotent = all(type(module).train in (*_IDEMPOTENT_TRAINS, _train) for module in modules)
-        walk = _ModuleWalk(_registrations, _children(modules), modules, idempotent)
+        walk = _ModuleWalk(_registrations, _children(modules), modules, param_modules, idempotent)
         # The module's own dict, past ``nn.Module.__setattr__``: the cache is no attribute a state dict or repr sees.
         root.__dict__[_CACHE_ATTR] = walk
     return walk
@@ -63,7 +73,7 @@ def _parameters(self: nn.Module, recurse: bool = True) -> Iterator[nn.Parameter]
         yield from nn.Module.parameters(self, recurse)
         return
     seen = set()
-    for module in _walk(self).modules:
+    for module in _walk(self).param_modules:
         for param in module._parameters.values():
             if param is not None and param not in seen:
                 seen.add(param)

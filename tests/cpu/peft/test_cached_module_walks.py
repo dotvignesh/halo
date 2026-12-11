@@ -38,7 +38,7 @@ class _Net(nn.Module):
 
     def forward(self, ids):
         hidden = self.embed(ids)
-        for layer in self.layers:
+        for layer in self.layers[: len(self.layers)]:
             hidden = layer(hidden)
         return self.head(hidden)
 
@@ -142,6 +142,17 @@ def test_a_deep_copy_walks_its_own_modules():
     clone = copy.deepcopy(model)
     assert set(_cached(clone)).isdisjoint(_cached(model))
     assert _cached(clone) == _stock(clone)
+
+
+def test_transient_modulelist_slice_does_not_invalidate_the_cache():
+    """Slicing ``self.layers[:n]`` during forward builds a temporary ``ModuleList`` that fires the global registration
+    hook; that must not force a full ``modules()`` rebuild on every step."""
+    model = _model()
+    _cached(model)
+    with mock.patch.object(nn.Module, "modules", wraps=nn.Module.modules) as stock_modules:
+        model(torch.randint(0, 16, (2, 5)))
+        assert _cached(model) == _stock(model)
+        assert stock_modules.call_count == 0, "a transient ModuleList slice invalidated the cached walk"
 
 
 def test_patch_refuses_a_peft_override(monkeypatch):
