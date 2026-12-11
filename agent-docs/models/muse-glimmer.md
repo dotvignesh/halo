@@ -89,12 +89,16 @@ upstream's forward under LoRA, both checkpointing modes and FSDP2.
 
 The same knob runs the attention's q/k path on one kernel per projection (`halo/kernels/qk_norm_rope.py`) — loading
 each head's halves once in registers for the weightless per-head norm, the query's `qk_scale_factor` and, on a RoPE
-layer, the rotary over the whole head — and its attention output gate `attn_output * sigmoid(gate)` on one kernel
-(`halo/kernels/sigmoid_gate.py`). Each rounds to the input's dtype where upstream rounds, and the rotary takes cos and
-sin of batch 1 for every row. An attention with a KV cache, a sharded q or k projection, a hooked norm or a head_dim
-off a power of two runs upstream's forward. Context parallelism replaces the attention module and keeps its own q/k
-path. `tests/gpu/kernels/test_qk_norm_rope_kernel.py` holds both kernels to an fp64 copy of upstream's arithmetic and
-the tiny model to upstream's forward under both checkpointing modes.
+layer, the rotary over the whole head — its attention output gate `attn_output * sigmoid(gate)` on one kernel
+(`halo/kernels/sigmoid_gate.py`), and `MuseGlimmerForConditionalGeneration.forward`'s training head (when logits are not
+requested) on a chunked fused linear + scale + softcap + cross-entropy + token-accuracy kernel
+(`halo/kernels/fused_head_ce.py`) that skips `-100` target positions without materializing `[tokens, vocab]` logits.
+Each rounds to the input's dtype where upstream rounds, and the rotary takes cos and sin of batch 1 for every row. An
+attention with a KV cache, a sharded q or k projection, a hooked norm or a head_dim off a power of two runs upstream's
+forward; a sharded, hooked or biased `lm_head`, or an eval/logits call, runs upstream's head. Context parallelism
+replaces the attention module and keeps its own q/k path. `tests/gpu/kernels/test_qk_norm_rope_kernel.py` holds the
+kernels to an fp64 copy of upstream's arithmetic and the tiny model to upstream's forward under both checkpointing
+modes.
 
 The MLP's `silu(gate) * up` runs on Halo's [fused GLU](../optimization/liger-kernels.md) combine, which other families reach
 through their Liger role and which `use_liger_kernel: false` would turn off here; `HALO_FUSED_GLU=0` takes the eager

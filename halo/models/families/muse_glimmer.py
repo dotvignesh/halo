@@ -15,6 +15,7 @@ from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.env import env_flag
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
+from halo.kernels.fused_head_ce import fused_head_ce, warm_fused_head_ce_kernels
 from halo.kernels.qk_norm_rope import qk_norm_rope, warm_qk_norm_rope_kernels
 from halo.kernels.sandwich_norm import centered_rms_norm, norm_residual, norm_residual_norm, warm_sandwich_norm_kernels
 from halo.kernels.sigmoid_gate import sigmoid_gate, warm_sigmoid_gate_kernels
@@ -235,6 +236,170 @@ def patch_muse_glimmer_decoder_layer() -> None:
     patch_layer_forward(layer_cls, _build_forward(layer_cls.forward))
 
 
+def _head_reason(model: nn.Module, hidden_states: torch.Tensor, labels, logits_to_keep) -> str | None:
+    """Why the fused head CE cannot run this forward, or ``None``."""
+    if not model.training or labels is None or logits_to_keep != 0:
+        return _EXPECTED_FALLBACK
+    head = model.lm_head
+    if type(head) is not nn.Linear or head.bias is not None or _has_hooks(head):
+        return "an lm_head that is not a plain, bias-free, hook-free nn.Linear"
+    if type(head.weight) is not nn.Parameter:
+        return "an lm_head weight that is not a plain tensor, as sharded DTensors are"
+    if (
+        getattr(model, "loss_function", None)
+        is not modeling_muse_glimmer.MuseGlimmerForConditionalGeneration.loss_function
+    ):
+        # Bound method comparison via __func__ below; keep plain ForCausalLMLoss only.
+        bound = getattr(model, "loss_function", None)
+        if getattr(bound, "__name__", None) != "ForCausalLMLoss":
+            return "a custom loss_function"
+    return _tensor_reason(hidden_states)
+
+
+def is_head_ce_fusable(model: nn.Module, hidden_states: torch.Tensor, labels, logits_to_keep) -> bool:
+    """Whether ``MuseGlimmerForConditionalGeneration.forward`` runs its ``lm_head``, scale, softcap and cross-entropy on
+    the chunked fused kernel over unmasked labels without materializing ``[tokens, vocab]`` logits."""
+    return _fusable(_head_reason(model, hidden_states, labels, logits_to_keep), "causal LM head")
+
+
+def _build_conditional_generation_forward(original):
+    @functools.wraps(original)
+    def forward(
+        self,
+        input_ids=None,
+        pixel_values=None,
+        image_grid_thw=None,
+        pixel_values_videos=None,
+        video_grid_thw=None,
+        attention_mask=None,
+        position_ids=None,
+        cache=None,
+        inputs_embeds=None,
+        labels=None,
+        use_cache=None,
+        logits_to_keep=0,
+        mm_encoder_outputs=None,
+        **kwargs,
+    ):
+        if (
+            labels is None
+            or not self.training
+            or logits_to_keep != 0
+            or not uses_glimmer_norm_kernels()
+            or kwargs.get("return_dict") is False
+            or kwargs.get("skip_logits") is False
+        ):
+            return original(
+                self,
+                input_ids=input_ids,
+                pixel_values=pixel_values,
+                image_grid_thw=image_grid_thw,
+                pixel_values_videos=pixel_values_videos,
+                video_grid_thw=video_grid_thw,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                labels=labels,
+                use_cache=use_cache,
+                logits_to_keep=logits_to_keep,
+                mm_encoder_outputs=mm_encoder_outputs,
+                **kwargs,
+            )
+        outputs = self.model(
+            input_ids=input_ids,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            pixel_values_videos=pixel_values_videos,
+            video_grid_thw=video_grid_thw,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            mm_encoder_outputs=mm_encoder_outputs,
+            **kwargs,
+        )
+        hidden_states = outputs.last_hidden_state
+        if not is_head_ce_fusable(self, hidden_states, labels, logits_to_keep):
+            logits = self.lm_head(hidden_states)
+            logits = logits * self.config.text_config.output_multiplier
+            logits = logits / self.config.text_config.final_logit_softcapping
+            logits = torch.tanh(logits)
+            logits = logits * self.config.text_config.final_logit_softcapping
+            loss = self.loss_function(logits, labels, self.config.text_config.vocab_size, **kwargs)
+            return modeling_muse_glimmer.MuseGlimmerCausalLMOutputWithPast(
+                loss=loss,
+                logits=logits,
+                cache=outputs.cache,
+                hidden_states=outputs.hidden_states,
+                attentions=outputs.attentions,
+                image_outputs=outputs.image_outputs,
+                video_outputs=outputs.video_outputs,
+            )
+
+        shift_labels = kwargs.get("shift_labels")
+        if shift_labels is None:
+            shift_hidden = hidden_states[:, :-1, :]
+            shift_labels = labels[:, 1:]
+        else:
+            shift_hidden = hidden_states
+        text_cfg = self.config.text_config
+        loss, token_accuracy = fused_head_ce(
+            shift_hidden,
+            self.lm_head.weight,
+            shift_labels,
+            logit_scale=text_cfg.output_multiplier,
+            softcap=text_cfg.final_logit_softcapping,
+            ignore_index=kwargs.get("ignore_index", -100),
+            num_items_in_batch=kwargs.get("num_items_in_batch"),
+        )
+        result = modeling_muse_glimmer.MuseGlimmerCausalLMOutputWithPast(
+            loss=loss,
+            logits=None,
+            cache=outputs.cache,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+            image_outputs=outputs.image_outputs,
+            video_outputs=outputs.video_outputs,
+        )
+        result["token_accuracy"] = token_accuracy
+        return result
+
+    setattr(forward, _FORWARD_ATTR, True)
+    return forward
+
+
+def patch_muse_glimmer_conditional_generation() -> None:
+    """Idempotent. Replace ``MuseGlimmerForConditionalGeneration.forward`` with the chunked fused head CE forward
+    that falls back to upstream's whenever logits are needed or the head is not plain; a moved signature raises."""
+    model_cls = modeling_muse_glimmer.MuseGlimmerForConditionalGeneration
+    if getattr(model_cls.forward, _FORWARD_ATTR, False):
+        return
+    verify_upstream_parameters(
+        model_cls.forward,
+        (
+            "self",
+            "input_ids",
+            "pixel_values",
+            "image_grid_thw",
+            "pixel_values_videos",
+            "video_grid_thw",
+            "attention_mask",
+            "position_ids",
+            "cache",
+            "inputs_embeds",
+            "labels",
+            "use_cache",
+            "logits_to_keep",
+            "mm_encoder_outputs",
+            "kwargs",
+        ),
+        "patch_muse_glimmer_conditional_generation",
+    )
+    patch_layer_forward(model_cls, _build_conditional_generation_forward(model_cls.forward))
+
+
 def _warm_glu(layers: list[nn.Module]) -> None:
     widths = {
         (layer.input_layernorm.weight.device, layer.input_layernorm.weight.dtype, layer.mlp.intermediate_size)
@@ -285,6 +450,20 @@ def warm_glimmer_kernels(model: nn.Module) -> None:
     for device, dtype, width in sorted(gate_widths, key=str):
         if device.type == "cuda" and dtype in _SUPPORTED_DTYPES:
             warm_sigmoid_gate_kernels(device, dtype, width)
+    heads_ce = {
+        (
+            m.lm_head.weight.device,
+            m.lm_head.weight.dtype,
+            m.lm_head.weight.shape[0],
+            m.config.text_config.output_multiplier is not None,
+            m.config.text_config.final_logit_softcapping is not None,
+        )
+        for m in model.modules()
+        if isinstance(m, modeling_muse_glimmer.MuseGlimmerForConditionalGeneration) and type(m.lm_head) is nn.Linear
+    }
+    for device, dtype, vocab, scaled, capped in sorted(heads_ce, key=str):
+        if device.type == "cuda" and dtype in _SUPPORTED_DTYPES:
+            warm_fused_head_ce_kernels(device, dtype, vocab, scaled=scaled, capped=capped)
 
 
 def apply_muse_glimmer_patches() -> None:
@@ -292,4 +471,5 @@ def apply_muse_glimmer_patches() -> None:
     patch_muse_glimmer_decoder_layer()
     patch_muse_glimmer_attention()
     patch_muse_glimmer_mlp()
+    patch_muse_glimmer_conditional_generation()
     register_kernel_warmup(warm_glimmer_kernels)
