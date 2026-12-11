@@ -86,12 +86,14 @@ def _bwd_kernel(
 
 
 def _launch_args(x: torch.Tensor, scale: float | None, cos: torch.Tensor | None) -> dict:
-    """Shapes and switches of a launch. A cos of batch 1 serves every row of the batch: its batch stride is 0."""
+    """Shapes and switches of a launch. A cos of batch 1 serves every row of the batch: its batch stride is 0. A few
+    heads (a GQA key) fill one warp: more warps only idle, 20% slower on a B300."""
     tokens, heads, dim = x.shape[1], x.shape[2], x.shape[3]
     rotary_batch_stride = 0 if cos is None or cos.shape[0] == 1 else tokens
+    padded = triton.next_power_of_2(heads)
     return {"heads": heads, "tokens": tokens, "rotary_batch_stride": rotary_batch_stride,
-            "HEADS": triton.next_power_of_2(heads), "HALF_D": dim // 2, "SCALED": scale is not None,
-            "ROPE": cos is not None}  # fmt: skip
+            "HEADS": padded, "HALF_D": dim // 2, "SCALED": scale is not None,
+            "ROPE": cos is not None, "num_warps": 1 if padded <= 4 else 4}  # fmt: skip
 
 
 class _QKNormRope(torch.autograd.Function):
