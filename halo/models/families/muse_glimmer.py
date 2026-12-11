@@ -20,6 +20,7 @@ from halo.kernels.qk_norm_rope import qk_norm_rope, warm_qk_norm_rope_kernels
 from halo.kernels.sandwich_norm import centered_rms_norm, norm_residual, norm_residual_norm, warm_sandwich_norm_kernels
 from halo.kernels.sigmoid_gate import sigmoid_gate, warm_sigmoid_gate_kernels
 from halo.log import warn_once
+from halo.models.attention.selection import flash_attention_deterministic, flash_kernel
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -40,6 +41,11 @@ _warned_fallbacks: set[str] = set()
 def uses_glimmer_norm_kernels() -> bool:
     """Read per call, so a test or an A/B toggles without reinstalling."""
     return env_flag("HALO_GLIMMER_NORM_KERNELS", True)
+
+
+def uses_glimmer_dense_fa4() -> bool:
+    """Read per call, so a test or an A/B toggles without reinstalling."""
+    return env_flag("HALO_GLIMMER_DENSE_FA4", True)
 
 
 def _has_hooks(module: nn.Module) -> bool:
@@ -146,6 +152,62 @@ def _build_forward(original):
     return forward
 
 
+def _try_direct_fa4(
+    attention: nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    kwargs: dict,
+) -> torch.Tensor | None:
+    """Direct FA4 dense call for unpadded, unpacked batches (including one-document batches carrying a single-segment
+    ``[0, S]`` ``cu_seq_lens``), bypassing transformers' transpose-back, kwargs builder and slower varlen kernel."""
+    if (
+        not uses_glimmer_dense_fa4()
+        or attention.config._attn_implementation != "flash_attention_4"
+        or attention_mask is not None
+        or not attention.is_causal
+        or query.dtype not in (torch.bfloat16, torch.float16)
+        or (attention.training and attention.attention_dropout > 0)
+        or kwargs.get("output_attentions")
+        or kwargs.get("block_table") is not None
+        or kwargs.get("s_aux") is not None
+    ):
+        return None
+    batch, seq_len = query.shape[0], query.shape[1]
+    cu_q, cu_k = kwargs.get("cu_seq_lens_q"), kwargs.get("cu_seq_lens_k")
+    max_q, max_k = kwargs.get("max_length_q"), kwargs.get("max_length_k")
+    if cu_q is not None or cu_k is not None:
+        # One-document varlen set from DataCollator: [0, S] on a [1, S] batch is mathematically dense attention.
+        if not (
+            batch == 1
+            and cu_q is not None
+            and cu_k is not None
+            and cu_q.numel() == 2
+            and cu_k.numel() == 2
+            and max_q == seq_len
+            and max_k == seq_len
+        ):
+            return None
+    elif kwargs.get("position_ids") is not None and batch == 1:
+        # Without cu_seq_lens, batch=1 could be a packed multi-document row; stay on transformers' path.
+        # (Multi-row batches with attention_mask=None are never packed in transformers' _is_packed_sequence.)
+        return None
+    dense_fn = flash_kernel("flash_attention_4", varlen=False)
+    window = attention.sliding_window
+    window_size = (window - 1, window - 1) if window is not None and seq_len > window else (None, None)
+    out = dense_fn(
+        query,
+        key,
+        value,
+        softmax_scale=attention.scaling,
+        causal=True,
+        window_size=window_size,
+        deterministic=flash_attention_deterministic(),
+    )
+    return out[0] if isinstance(out, tuple) else out
+
+
 def _build_attention_forward(original):
     @functools.wraps(original)
     def forward(self, hidden_states, position_embeddings=None, attention_mask=None, cache=None, **kwargs):
@@ -158,20 +220,24 @@ def _build_attention_forward(original):
         query = qk_norm_rope(self.q_proj(hidden_states).view(hidden_shape), eps, self.qk_scale_factor, cos, sin)
         key = qk_norm_rope(self.k_proj(hidden_states).view(hidden_shape), eps, None, cos, sin)
         value = self.v_proj(hidden_states).view(hidden_shape)
-        attention_interface = modeling_muse_glimmer.ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation, modeling_muse_glimmer.eager_attention_forward
-        )
-        attn_output, attn_weights = attention_interface(
-            self,
-            query.transpose(1, 2),
-            key.transpose(1, 2),
-            value.transpose(1, 2),
-            attention_mask,
-            dropout=self.attention_dropout if self.training else 0.0,
-            scaling=self.scaling,
-            sliding_window=self.sliding_window,
-            **kwargs,
-        )
+        attn_output = _try_direct_fa4(self, query, key, value, attention_mask, kwargs)
+        if attn_output is not None:
+            attn_weights = None
+        else:
+            attention_interface = modeling_muse_glimmer.ALL_ATTENTION_FUNCTIONS.get_interface(
+                self.config._attn_implementation, modeling_muse_glimmer.eager_attention_forward
+            )
+            attn_output, attn_weights = attention_interface(
+                self,
+                query.transpose(1, 2),
+                key.transpose(1, 2),
+                value.transpose(1, 2),
+                attention_mask,
+                dropout=self.attention_dropout if self.training else 0.0,
+                scaling=self.scaling,
+                sliding_window=self.sliding_window,
+                **kwargs,
+            )
         attn_output = attn_output.reshape(*input_shape, -1)
         attn_output = sigmoid_gate(attn_output, self.gate_proj(hidden_states))
         return self.o_proj(attn_output), attn_weights

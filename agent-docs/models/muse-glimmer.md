@@ -100,6 +100,16 @@ replaces the attention module and keeps its own q/k path. `tests/gpu/kernels/tes
 kernels to an fp64 copy of upstream's arithmetic and the tiny model to upstream's forward under both checkpointing
 modes.
 
+On FA4, an attention call whose row holds one document calls FA4's dense kernel directly, behind
+`HALO_GLIMMER_DENSE_FA4` (on by default): an unpadded batch with no `cu_seq_lens`, or one row whose `cu_seq_lens` is the
+single span `[0, S]`, as the completion-only collator emits for an unpacked row. transformers would run the varlen
+kernel on that row; the dense one computes the same attention with the same scale and window (`(w - 1, w - 1)` past
+the window), and skips the transposes around transformers' wrapper. A row with two or more documents, a mask, a cache or
+dropout keeps transformers' path. The FA4 warm-up already compiles the dense kernels with and without the window.
+`tests/gpu/models/test_glimmer_dense_fa4.py` holds the dense path to an fp32 eager copy, no worse than the varlen path,
+past and inside the window; checks that a two-document row keeps the varlen kernel; and that a window one token wider
+fails the comparison.
+
 The MLP's `silu(gate) * up` runs on Halo's [fused GLU](../optimization/liger-kernels.md) combine, which other families reach
 through their Liger role and which `use_liger_kernel: false` would turn off here; `HALO_FUSED_GLU=0` takes the eager
 form.
