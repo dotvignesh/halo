@@ -87,14 +87,14 @@ model load at the layer's width (`warm_glimmer_kernels`). `tests/gpu/kernels/tes
 to an fp64 copy of upstream's norm, no worse than upstream's own error at the same dtype, and the tiny model to
 upstream's forward under LoRA, both checkpointing modes and FSDP2.
 
-The same knob runs the attention's q/k path on one kernel per projection (`halo/kernels/qk_norm_rope.py`): the
-weightless per-head norm, the query's `qk_scale_factor` and, on a RoPE layer, the rotary over the whole head, where
-upstream launches about fifteen kernels a projection. It rounds to the input's dtype after the norm, after the scale
-and after each of `x * cos`, `rotate_half(x) * sin` and their sum, as upstream does, and takes cos and sin of batch 1
-for every row. An attention with a KV cache, a sharded q or k projection, a hooked norm or a head_dim off a power of
-two runs upstream's forward. Context parallelism replaces the attention module and keeps its own q/k path.
-`tests/gpu/kernels/test_qk_norm_rope_kernel.py` holds the kernel to an fp64 copy of upstream's arithmetic and the tiny
-model to upstream's forward under both checkpointing modes.
+The same knob runs the attention's q/k path on one kernel per projection (`halo/kernels/qk_norm_rope.py`) — loading
+each head's halves once in registers for the weightless per-head norm, the query's `qk_scale_factor` and, on a RoPE
+layer, the rotary over the whole head — and its attention output gate `attn_output * sigmoid(gate)` on one kernel
+(`halo/kernels/sigmoid_gate.py`). Each rounds to the input's dtype where upstream rounds, and the rotary takes cos and
+sin of batch 1 for every row. An attention with a KV cache, a sharded q or k projection, a hooked norm or a head_dim
+off a power of two runs upstream's forward. Context parallelism replaces the attention module and keeps its own q/k
+path. `tests/gpu/kernels/test_qk_norm_rope_kernel.py` holds both kernels to an fp64 copy of upstream's arithmetic and
+the tiny model to upstream's forward under both checkpointing modes.
 
 The MLP's `silu(gate) * up` runs on Halo's [fused GLU](../optimization/liger-kernels.md) combine, which other families reach
 through their Liger role and which `use_liger_kernel: false` would turn off here; `HALO_FUSED_GLU=0` takes the eager

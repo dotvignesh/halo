@@ -17,6 +17,7 @@ from halo.env import env_flag
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.qk_norm_rope import qk_norm_rope, warm_qk_norm_rope_kernels
 from halo.kernels.sandwich_norm import centered_rms_norm, norm_residual, norm_residual_norm, warm_sandwich_norm_kernels
+from halo.kernels.sigmoid_gate import sigmoid_gate, warm_sigmoid_gate_kernels
 from halo.log import warn_once
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -170,8 +171,8 @@ def _build_attention_forward(original):
             sliding_window=self.sliding_window,
             **kwargs,
         )
-        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-        attn_output = attn_output * torch.sigmoid(self.gate_proj(hidden_states))
+        attn_output = attn_output.reshape(*input_shape, -1)
+        attn_output = sigmoid_gate(attn_output, self.gate_proj(hidden_states))
         return self.o_proj(attn_output), attn_weights
 
     setattr(forward, _FORWARD_ATTR, True)
@@ -273,6 +274,17 @@ def warm_glimmer_kernels(model: nn.Module) -> None:
     for device, dtype, head_dim, count in sorted(heads, key=str):
         if device.type == "cuda" and dtype in _SUPPORTED_DTYPES and not head_dim & (head_dim - 1):
             warm_qk_norm_rope_kernels(device, dtype, (count,), head_dim)
+    gate_widths = {
+        (
+            layer.input_layernorm.weight.device,
+            layer.input_layernorm.weight.dtype,
+            layer.self_attn.config.num_attention_heads * layer.self_attn.head_dim,
+        )
+        for layer in layers
+    }
+    for device, dtype, width in sorted(gate_widths, key=str):
+        if device.type == "cuda" and dtype in _SUPPORTED_DTYPES:
+            warm_sigmoid_gate_kernels(device, dtype, width)
 
 
 def apply_muse_glimmer_patches() -> None:

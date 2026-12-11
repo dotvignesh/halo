@@ -12,7 +12,9 @@ import torch
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.kernels import qk_norm_rope as kernels
+from halo.kernels import sigmoid_gate as gate_kernels
 from halo.kernels.qk_norm_rope import qk_norm_rope, warm_qk_norm_rope_kernels
+from halo.kernels.sigmoid_gate import sigmoid_gate, warm_sigmoid_gate_kernels
 from halo.models.families import muse_glimmer as family
 from halo.models.families.muse_glimmer import apply_muse_glimmer_patches
 from tests.common.harness import gpu_test_main, record_check
@@ -169,6 +171,49 @@ def test_model_matches_upstream(model, reentrant):
     assert worst < MODEL_FP32_GRAD_TOL, f"reentrant={reentrant}: {worst:.2e}"
 
 
+def test_sigmoid_gate_matches_fp64_and_warm_up():
+    """The attention output gate ``x * sigmoid(gate)`` against fp64, with negative control and warm-up check."""
+    for dtype in FLOORS:
+        for width in (64, 1100, 4096):
+            for rows in (1, 37, 513):
+                gen = torch.Generator(device="cuda").manual_seed(width + rows)
+                x = (torch.randn(rows, width, generator=gen, device="cuda") * 2).to(dtype)
+                g = (torch.randn(rows, width, generator=gen, device="cuda") * 3).to(dtype)
+                cot = torch.randn(rows, width, generator=gen, device="cuda")
+
+                def _gate_vjp(fn, tx, tg):
+                    tx, tg = tx.detach().clone().requires_grad_(), tg.detach().clone().requires_grad_()
+                    out = fn(tx, tg)
+                    out.backward(cot.to(out.dtype))
+                    return out.detach(), tx.grad, tg.grad
+
+                ref = _gate_vjp(lambda a, b: a * torch.sigmoid(b), x.double(), g.double())
+                stock = _gate_vjp(lambda a, b: a * torch.sigmoid(b), x, g)
+                fused = _gate_vjp(sigmoid_gate, x, g)
+                bound = max(FLOORS[dtype], STOCK_ERROR_RATIO * _worst(stock, ref))
+                err = _worst(fused, ref)
+                assert err <= bound, f"sigmoid_gate {rows}x{width} {dtype}: {err:.2e} > {bound:.2e}"
+    # Negative control: negated gate must fail by CONTROL_MARGIN.
+    x = torch.randn(37, 128, device="cuda", dtype=torch.bfloat16)
+    g = torch.randn(37, 128, device="cuda", dtype=torch.bfloat16) * 2
+    ref_out = (x.double() * torch.sigmoid(g.double())).to(torch.bfloat16)
+    wrong = fro_rel_err(sigmoid_gate(x, -g), ref_out)
+    assert wrong > CONTROL_MARGIN * FLOORS[torch.bfloat16], f"negated gate scored {wrong:.2e}"
+    # Warm-up leaves zero compiles across row counts.
+    for fn in (gate_kernels._fwd_kernel, gate_kernels._bwd_kernel):
+        fn.device_caches.clear()
+    warm_sigmoid_gate_kernels(torch.device("cuda"), torch.bfloat16, 4096)
+    device = torch.cuda.current_device()
+    warm = sum(len(fn.device_caches[device][0]) for fn in (gate_kernels._fwd_kernel, gate_kernels._bwd_kernel))
+    assert warm > 0
+    for rows in (1, 37, 512, 4096):
+        tx = torch.randn(rows, 4096, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        tg = torch.randn(rows, 4096, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        sigmoid_gate(tx, tg).sum().backward()
+    now = sum(len(fn.device_caches[device][0]) for fn in (gate_kernels._fwd_kernel, gate_kernels._bwd_kernel))
+    assert now == warm, f"{now - warm} sigmoid_gate binaries compiled after warm-up"
+
+
 @gpu_test_main(exact_world_size=1, prefix="qk_norm_rope_kernel", partial_state=False)
 def run(ctx) -> dict:
     apply_muse_glimmer_patches()
@@ -178,6 +223,7 @@ def run(ctx) -> dict:
     record_check(checks, "negative_controls", test_negative_controls_fail_the_comparison)
     record_check(checks, "repeatable", test_runs_repeat_bitwise)
     record_check(checks, "no_compile_after_warm_up", test_no_compile_after_the_warm_up_for_any_token_count)
+    record_check(checks, "sigmoid_gate", test_sigmoid_gate_matches_fp64_and_warm_up)
     torch.manual_seed(0)
     model = copy.deepcopy(TINY_MUSE_GLIMMER_FAMILY.build({})).cuda().float()
     for reentrant in (None, True, False):
