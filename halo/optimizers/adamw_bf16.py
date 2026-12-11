@@ -323,7 +323,11 @@ def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int
         ea_offs.append(dea // sea)
         easq_offs.append(deasq // seasq)
         num_programs += (n + per_program - 1) // per_program
-    index = torch.tensor([first_programs, numels, seeds, p_offs, g_offs, ea_offs, easq_offs], dtype=torch.int64)
+    rows: list[list[int]] = [[] for _ in range(_INDEX_ROWS)]
+    rows[_ROW_FIRST_PROGRAM], rows[_ROW_NUMEL], rows[_ROW_SEED] = first_programs, numels, seeds
+    for row, offsets in zip(_ROLE_ROWS, (p_offs, g_offs, ea_offs, easq_offs), strict=True):
+        rows[row] = offsets
+    index = torch.tensor(rows, dtype=torch.int64)
     first_hp = updates[0].hparams
     if all(u.hparams == first_hp for u in updates):
         hparams = torch.tensor(first_hp, dtype=torch.float32).unsqueeze(1).expand(-1, len(updates)).contiguous()
