@@ -6,6 +6,7 @@ keeps, runs PEFT's forward."""
 from __future__ import annotations
 
 import functools
+from typing import NamedTuple
 
 import torch
 from peft.tuners.lora import layer as lora_layer
@@ -51,11 +52,18 @@ def _dropout_p(module: nn.Module) -> float | None:
     return module.p if module.p < 1 else None
 
 
-def _fused_adapter_details(
-    layer: lora_layer.Linear, x: torch.Tensor
-) -> tuple[str, float, torch.Tensor, torch.Tensor, torch.Tensor, float] | None:
-    """The one adapter the fused path serves for ``x``, its dropout probability, its three weight tensors and scaling,
-    or ``None`` where PEFT's forward runs."""
+class _FusedCall(NamedTuple):
+    adapter: str
+    p: float
+    weight: torch.Tensor
+    lora_a: torch.Tensor
+    lora_b: torch.Tensor
+    scaling: float
+
+
+def _fused_adapter(layer: lora_layer.Linear, x: torch.Tensor) -> _FusedCall | None:
+    """The one adapter the fused path serves for ``x`` with the tensors the function takes, or ``None`` where PEFT's
+    forward runs."""
     if not uses_lora_fused_linear() or layer.disable_adapters or layer.merged or layer.fan_in_fan_out:
         return None
     if not x.is_cuda or x.numel() == 0:
@@ -63,77 +71,21 @@ def _fused_adapter_details(
     # Autocast to the tensors' own dtype casts nothing, so the function computes what PEFT's forward would.
     if torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") != x.dtype:
         return None
-    active_adapters = layer.active_adapters
-    lora_a_dict = layer.lora_A
-    if len(active_adapters) == 1:
-        adapter = active_adapters[0]
-        if adapter not in lora_a_dict:
-            return None
-    else:
-        active = [name for name in active_adapters if name in lora_a_dict]
-        if len(active) != 1:
-            return None
-        adapter = active[0]
+    active = [name for name in layer.active_adapters if name in layer.lora_A]
+    if len(active) != 1:
+        return None
+    adapter = active[0]
     if adapter in layer.lora_variant or layer.lora_bias[adapter]:
         return None
-    base = layer.base_layer
-    if hasattr(base, "base_layer"):
-        base = layer.get_base_layer()
-    lora_a, lora_b = lora_a_dict[adapter], layer.lora_B[adapter]
-    if (
-        type(base) is not nn.Linear
-        or base.bias is not None
-        or base._forward_hooks
-        or base._forward_pre_hooks
-        or base._backward_hooks
-        or type(base.weight) is not nn.Parameter
-        or base.weight.requires_grad
-    ):
+    base, lora_a, lora_b = layer.get_base_layer(), layer.lora_A[adapter], layer.lora_B[adapter]
+    if not (_plain_linear(base) and _plain_linear(lora_a) and _plain_linear(lora_b)) or base.weight.requires_grad:
         return None
-    if (
-        type(lora_a) is not nn.Linear
-        or lora_a.bias is not None
-        or lora_a._forward_hooks
-        or lora_a._forward_pre_hooks
-        or lora_a._backward_hooks
-        or type(lora_a.weight) is not nn.Parameter
-    ):
+    if not x.dtype == base.weight.dtype == lora_a.weight.dtype == lora_b.weight.dtype:
         return None
-    if (
-        type(lora_b) is not nn.Linear
-        or lora_b.bias is not None
-        or lora_b._forward_hooks
-        or lora_b._forward_pre_hooks
-        or lora_b._backward_hooks
-        or type(lora_b.weight) is not nn.Parameter
-    ):
+    p = _dropout_p(layer.lora_dropout[adapter])
+    if p is None:
         return None
-    bw, aw, bw_lora = base.weight, lora_a.weight, lora_b.weight
-    if not (x.dtype == bw.dtype == aw.dtype == bw_lora.dtype):
-        return None
-    drop = layer.lora_dropout[adapter]
-    if drop._forward_hooks or drop._forward_pre_hooks or drop._backward_hooks:
-        return None
-    t_drop = type(drop)
-    if t_drop is nn.Dropout:
-        if not drop.training or drop.p == 0:
-            p = 0.0
-        elif drop.p < 1:
-            p = drop.p
-        else:
-            return None
-    elif t_drop is nn.Identity:
-        p = 0.0
-    else:
-        return None
-    return adapter, p, bw, aw, bw_lora, layer.scaling[adapter]
-
-
-def _fused_adapter(layer: lora_layer.Linear, x: torch.Tensor) -> tuple[str, float] | None:
-    """The one adapter the fused path serves for ``x`` and its dropout probability, or ``None`` where PEFT's forward
-    runs."""
-    details = _fused_adapter_details(layer, x)
-    return None if details is None else (details[0], details[1])
+    return _FusedCall(adapter, p, base.weight, lora_a.weight, lora_b.weight, layer.scaling[adapter])
 
 
 class _LoraLinear(torch.autograd.Function):
@@ -173,21 +125,10 @@ class _LoraLinear(torch.autograd.Function):
 def _build_forward(original):
     @functools.wraps(original)
     def forward(self, x, *args, **kwargs):
-        fused = None if args or kwargs else _fused_adapter(self, x)
-        if fused is None:
+        call = None if args or kwargs else _fused_adapter(self, x)
+        if call is None:
             return original(self, x, *args, **kwargs)
-        adapter, p = fused
-        base = self.base_layer
-        if hasattr(base, "base_layer"):
-            base = self.get_base_layer()
-        return _LoraLinear.apply(
-            x,
-            base.weight,
-            self.lora_A[adapter].weight,
-            self.lora_B[adapter].weight,
-            self.scaling[adapter],
-            p,
-        )
+        return _LoraLinear.apply(x, call.weight, call.lora_a, call.lora_b, call.scaling, call.p)
 
     setattr(forward, _FORWARD_ATTR, True)
     return forward

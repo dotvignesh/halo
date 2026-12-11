@@ -128,9 +128,9 @@ def test_dropout_draws_peft_masks():
 def test_the_path_takes_only_one_vanilla_adapter():
     x = _inputs(300, (2, 37), torch.bfloat16)
     with knob("1"):
-        assert lora_forward._fused_adapter(_layer(_adapted(300, 1100, 16, torch.bfloat16)), x) == ("default", 0.0)
+        assert lora_forward._fused_adapter(_layer(_adapted(300, 1100, 16, torch.bfloat16)), x)[:2] == ("default", 0.0)
         dropped = _adapted(300, 1100, 16, torch.bfloat16, dropout=0.1)
-        assert lora_forward._fused_adapter(_layer(dropped), x) == ("default", 0.1)
+        assert lora_forward._fused_adapter(_layer(dropped), x)[:2] == ("default", 0.1)
         merged = _adapted(300, 1100, 16, torch.bfloat16)
         _layer(merged).merge()
         two = _adapted(300, 1100, 16, torch.bfloat16)
@@ -155,7 +155,7 @@ def test_the_path_takes_only_one_vanilla_adapter():
         assert lora_forward._fused_adapter(plain, x.float()) is None, "a mismatched dtype took the fused path"
         assert lora_forward._fused_adapter(plain, x.cpu()) is None, "a CPU input took the fused path"
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            assert lora_forward._fused_adapter(plain, x) == ("default", 0.0), "bf16 autocast over bf16 fell back"
+            assert lora_forward._fused_adapter(plain, x)[:2] == ("default", 0.0), "bf16 autocast over bf16 fell back"
             full = _layer(_adapted(300, 1100, 16, torch.float32))
             assert lora_forward._fused_adapter(full, x.float()) is None, "autocast to another dtype took the path"
     with knob("0"):
