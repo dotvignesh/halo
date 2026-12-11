@@ -2,7 +2,7 @@
 ``HALO_CACHED_MODULE_WALKS``. A LoRA wrap adds about ten modules per adapted linear, and HF's trainer walks the tree
 recursively three times a step while the GPU idles: ``model.train()``, then ``clip_grad_norm_`` and ``zero_grad`` over
 ``model.parameters()``. Each call reads the parameters fresh from the modules, so FSDP2's swaps show; the list is
-rebuilt after any module registration or a change in any module's child count."""
+rebuilt after a module or parameter registers on one of its modules, or any module's child count changes."""
 
 from __future__ import annotations
 
@@ -11,28 +11,30 @@ from dataclasses import dataclass
 
 from peft import PeftModel
 from torch import nn
-from torch.nn.modules.module import register_module_module_registration_hook
+from torch.nn.modules.module import (
+    register_module_module_registration_hook,
+    register_module_parameter_registration_hook,
+)
 from transformers import PreTrainedModel
 
 from halo.env import env_flag
 
 _PATCHED_ATTR = "_halo_cached_module_walks"
 _CACHE_ATTR = "_halo_module_walk"
+# Marks a module of a cached tree, so a registration on it, and only on it, invalidates the cache.
+_TRACKED_ATTR = "_halo_module_walk_tracked"
 # ``train()`` of these classes does nothing to a module already in the requested mode.
 _IDEMPOTENT_TRAINS = (nn.Module.train, PreTrainedModel.train)
 
 _registrations = 0
 
 
-def _count_registration(module: nn.Module, name: str, submodule: nn.Module | None) -> None:
+def _count_registration(module: nn.Module, name: str, value: nn.Module | nn.Parameter | None) -> None:
+    """A module or parameter registered on a module of a cached tree can change it; transient containers (such as the
+    ``ModuleList`` that ``self.layers[:n]`` builds during a forward) are ignored."""
     global _registrations
-    # Only a registration on a module that already belongs to a cached tree can change that tree; transient
-    # containers (such as ``ModuleList.__getitem__`` slicing ``self.layers[:n]`` during forward) are ignored.
     if _TRACKED_ATTR in module.__dict__:
         _registrations += 1
-
-
-_TRACKED_ATTR = "_halo_module_walk_tracked"
 
 
 @dataclass
@@ -100,6 +102,7 @@ def patch_peft_model_module_walks() -> None:
                 "Set HALO_CACHED_MODULE_WALKS=0 and review patch_peft_model_module_walks against the installed PEFT."
             )
     register_module_module_registration_hook(_count_registration)
+    register_module_parameter_registration_hook(_count_registration)
     for function in (_parameters, _train):
         setattr(function, _PATCHED_ATTR, True)
     PeftModel.parameters = _parameters

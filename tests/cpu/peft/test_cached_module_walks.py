@@ -89,6 +89,8 @@ def test_parameters_follow_a_changed_tree():
     layer = model.base_model.model.layers[0].up
     del layer.lora_A["second"]
     assert _cached(model) == _stock(model), "a deleted module's parameters remain"
+    model.base_model.model.layers[1].act.register_parameter("added", nn.Parameter(torch.zeros(_DIM)))
+    assert _cached(model) == _stock(model), "a parameter registered on a parameterless module is missing"
     replacement = nn.Parameter(torch.zeros(_DIM, _DIM))
     layer.base_layer._parameters["weight"] = replacement  # As FSDP2 swaps a parameter, past every hook.
     assert id(replacement) in _cached(model)
