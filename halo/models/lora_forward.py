@@ -108,9 +108,12 @@ class _LoraLinear(torch.autograd.Function):
     def backward(ctx, grad_out):
         weight, lora_a, lora_b, dropped, mask, hidden = ctx.saved_tensors
         grad_rows = grad_out.reshape(-1, grad_out.shape[-1])
-        grad_hidden = torch.mm(grad_rows, lora_b).mul_(ctx.scaling)
+        # The scaling rides the GEMM's alpha: one rounding and no separate multiply kernel (exact for a power of two).
+        grad_hidden = hidden.new_empty(hidden.shape).addmm_(grad_rows, lora_b, beta=0, alpha=ctx.scaling)
         grad_a = torch.mm(grad_hidden.t(), dropped) if ctx.needs_input_grad[2] else None
-        grad_b = torch.mm(grad_rows.t(), hidden).mul_(ctx.scaling) if ctx.needs_input_grad[3] else None
+        grad_b = None
+        if ctx.needs_input_grad[3]:
+            grad_b = lora_b.new_empty(lora_b.shape).addmm_(grad_rows.t(), hidden, beta=0, alpha=ctx.scaling)
         grad_x = None
         if ctx.needs_input_grad[0]:
             grad_x = torch.mm(grad_hidden, lora_a)

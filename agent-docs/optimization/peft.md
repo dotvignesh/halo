@@ -321,8 +321,9 @@ PEFT's LoRA linear runs the frozen linear and the adapter as separate ops, scale
 under checkpointing, and about six autograd nodes per adapter. `halo/models/lora_forward.py` replaces
 `lora.Linear.forward` with one autograd function, behind `HALO_LORA_FUSED_LINEAR` (on by default). The frozen GEMM
 adds the adapter's output in its epilogue, with the scaling as its `beta` (`addmm_` in place, so no copy of the
-addend), and backward adds the frozen GEMM's input gradient onto the adapter's the same way. The output rounds once
-where PEFT rounds twice. The dropout is `native_dropout`, the kernel `F.dropout` runs on CUDA, drawn on the input in
+addend), and backward adds the frozen GEMM's input gradient onto the adapter's the same way. The backward's two
+scaled GEMMs carry the scaling as their `alpha`, with no separate multiply. The output and those gradients round once
+where PEFT rounds twice; at a power-of-two scaling, such as the release recipes' 2, the gradients are bit-identical. The dropout is `native_dropout`, the kernel `F.dropout` runs on CUDA, drawn on the input in
 its own layout, so a seed draws PEFT's masks, and checkpointing's recompute draws them again. DoRA, a LoRA bias,
 several active adapters, a merged layer, `fan_in_fan_out`, a base linear with a bias or a trainable weight, a hooked
 or sharded linear, a dropout module other than `nn.Dropout` or `nn.Identity`, mixed dtypes, autocast to another dtype,
