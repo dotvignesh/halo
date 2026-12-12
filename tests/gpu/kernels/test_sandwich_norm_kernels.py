@@ -31,6 +31,8 @@ from tests.common.numerics import fro_rel_err
 from tests.common.tiny_models import TINY_MUSE_GLIMMER_FAMILY
 
 KNOB = "HALO_GLIMMER_NORM_KERNELS"
+# The model checks count the modular forward's norm calls; the layer functions have their own test.
+LAYER_KNOB = "HALO_GLIMMER_LAYER_FUNCTIONS"
 # A kernel output or gradient holds under this or ``STOCK_ERROR_RATIO`` times what upstream's form loses at the same
 # dtype against fp64, whichever is larger.
 FLOORS = {torch.float32: 2e-6, torch.bfloat16: 2e-3, torch.float16: 5e-4}
@@ -51,16 +53,16 @@ _KERNEL_FUNCTIONS = (kernels._fwd_kernel, kernels._bwd_kernel)
 
 
 @contextlib.contextmanager
-def knob(value: str):
-    previous = os.environ.get(KNOB)
-    os.environ[KNOB] = value
+def knob(value: str, name: str = KNOB):
+    previous = os.environ.get(name)
+    os.environ[name] = value
     try:
         yield
     finally:
         if previous is None:
-            os.environ.pop(KNOB)
+            os.environ.pop(name)
         else:
-            os.environ[KNOB] = previous
+            os.environ[name] = previous
 
 
 def _norm(hidden: int, eps: float, dtype: torch.dtype, seed: int, *, trained: bool = True):
@@ -163,7 +165,7 @@ def test_negative_controls_fail_the_comparison():
         zeros = torch.zeros_like(grad_total)
         return zeros, zeros, torch.zeros_like(weight), None, torch.zeros_like(pre_weight), None
 
-    with mock.patch.object(kernels._NormAdd, "backward", lost_gradients):
+    with mock.patch.object(kernels.NormAddFunction, "backward", lost_gradients):
         broken = _worst(_vjp("boundary", post, pre, x, residual, fused=True), reference)
     assert broken > CONTROL_MARGIN * bound, f"a lost backward scored {broken:.2e} against {bound:.2e}"
 
@@ -249,7 +251,11 @@ def _loss_and_grads(model, batch: dict, mode: str, *, recomputed: bool = False):
     """Loss and gradients of one step. In mode ``1`` every decoder layer must have run the kernels (again in its
     checkpoint's recompute when ``recomputed``), so a silent fallback cannot make the modes agree."""
     model.zero_grad()
-    with knob(mode), mock.patch.object(family, "norm_residual_norm", wraps=norm_residual_norm) as boundary:
+    with (
+        knob(mode),
+        knob("0", LAYER_KNOB),
+        mock.patch.object(family, "norm_residual_norm", wraps=norm_residual_norm) as boundary,
+    ):
         loss = model(use_cache=False, **batch).loss
         loss.backward()
     if mode == "1":

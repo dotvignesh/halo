@@ -116,6 +116,19 @@ dropout keeps transformers' path. The FA4 warm-up already compiles the dense ker
 past and inside the window; checks that a two-document row keeps the varlen kernel; and that a window one token wider
 fails the comparison.
 
+Where every part of a layer takes its kernel, the layer runs as three autograd functions around the attention kernel
+and the GLU (`halo/models/families/muse_glimmer_layer.py`), behind `HALO_GLIMMER_LAYER_FUNCTIONS` (on by default): the
+pre-norm, the q/k/v/gate projections and the q/k norm-rotary; the output gate, `o_proj`, the boundary norms and the MLP's
+gate and up; and `down_proj` with the last norm. Each calls the kernels' own autograd functions' `forward` and
+`backward` with an inner context, so the math is theirs, while autograd records five nodes a layer instead of twelve and
+no `nn.Module` call. Activations still go through `save_for_backward`, so a checkpoint drops and recomputes every one;
+parameters are held by reference. A hooked attention or MLP, trainable norms, attention dropout, or a linear the
+[shared-input path](../optimization/peft.md#linears-that-share-an-input) refuses runs the modular forward. On a host-bound
+52-layer model at the release's LoRA, the step took 8% less time. `tests/gpu/models/test_glimmer_layer_functions.py`
+holds the tiny model's loss and gradients to the modular path's in fp32 and bf16 under no, reentrant and non-reentrant
+checkpointing, checks that a checkpointed forward holds no more memory, the fallbacks, and that a lost residual gradient
+fails.
+
 The MLP's `silu(gate) * up` runs on Halo's [fused GLU](../optimization/liger-kernels.md) combine, which other families reach
 through their Liger role and which `use_liger_kernel: false` would turn off here; `HALO_FUSED_GLU=0` takes the eager
 form.

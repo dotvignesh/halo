@@ -96,7 +96,7 @@ def _launch_args(x: torch.Tensor, scale: float | None, cos: torch.Tensor | None)
             "ROPE": cos is not None, "num_warps": 1 if padded <= 4 else 4}  # fmt: skip
 
 
-class _QKNormRope(torch.autograd.Function):
+class QKNormRopeFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, eps, scale, cos, sin):
         if x.dim() != 4 or x.shape[-1] & (x.shape[-1] - 1) or x.shape[-1] % 2:
@@ -140,7 +140,7 @@ def qk_norm_rope(
     """For a ``[batch, tokens, heads, head_dim]`` projection: each head's ``x * rsqrt(mean(x^2) + eps)``, times
     ``scale`` unless it is ``None``, then ``x * cos + rotate_half(x) * sin`` with ``[batch or 1, tokens, head_dim]`` cos
     and sin unless they are ``None``. Computed in fp32, rounded to ``x``'s dtype where the eager form rounds."""
-    return _QKNormRope.apply(x, eps, scale, cos, sin)
+    return QKNormRopeFunction.apply(x, eps, scale, cos, sin)
 
 
 def warm_qk_norm_rope_kernels(device: torch.device, dtype: torch.dtype, heads: tuple[int, ...], head_dim: int) -> None:

@@ -134,7 +134,7 @@ def _weight_grad(grad: torch.Tensor, x: torch.Tensor, rstd: torch.Tensor, weight
     return total.to(weight.dtype)
 
 
-class _CenteredRMSNorm(torch.autograd.Function):
+class CenteredRMSNormFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
         rows = _rows(x, weight)
@@ -160,7 +160,7 @@ class _CenteredRMSNorm(torch.autograd.Function):
         return dx.view(grad_out.shape), dweight, None
 
 
-class _NormAdd(torch.autograd.Function):
+class NormAddFunction(torch.autograd.Function):
     """``residual + norm(x)``, and with a pre-norm weight also ``norm_pre`` of that sum."""
 
     @staticmethod
@@ -222,13 +222,13 @@ class _NormAdd(torch.autograd.Function):
 def centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """``x * rsqrt(mean(x^2) + eps) * (1 + weight)`` over the last dimension, computed in fp32 and stored in ``x``'s
     dtype."""
-    return _CenteredRMSNorm.apply(x, weight, eps)
+    return CenteredRMSNormFunction.apply(x, weight, eps)
 
 
 def norm_residual(x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """``residual + centered_rms_norm(x, weight, eps)``, the norm stored in ``x``'s dtype before the add as in the
     eager form."""
-    return _NormAdd.apply(x, residual, weight, eps, None, None)
+    return NormAddFunction.apply(x, residual, weight, eps, None, None)
 
 
 def norm_residual_norm(
@@ -236,7 +236,7 @@ def norm_residual_norm(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``(total, centered_rms_norm(total, pre_weight, pre_eps))`` for ``total = norm_residual(x, residual, weight,
     eps)``: the boundary of a sandwich-norm layer, where one sublayer's post-norm and the next one's pre-norm meet."""
-    return _NormAdd.apply(x, residual, weight, eps, pre_weight, pre_eps)
+    return NormAddFunction.apply(x, residual, weight, eps, pre_weight, pre_eps)
 
 
 def warm_sandwich_norm_kernels(

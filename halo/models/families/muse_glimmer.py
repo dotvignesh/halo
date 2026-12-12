@@ -1,12 +1,13 @@
-"""Muse Glimmer's decoder on Halo's kernels: the sandwich norms, the attention's q/k norm-rotary and output gate under
-``HALO_GLIMMER_NORM_KERNELS``, one-document attention on FA4's dense kernel under ``HALO_GLIMMER_DENSE_FA4``, the MLP on
-the fused GLU, and the training head on a chunked fused cross-entropy under ``HALO_GLIMMER_FUSED_HEAD``. Upstream's
-forwards are the reference and the fallback wherever a kernel cannot run."""
+"""Muse Glimmer's decoder on Halo's kernels: the sandwich norms, q/k norm-rotary and output gate
+(``HALO_GLIMMER_NORM_KERNELS``), one-document attention on FA4's dense kernel (``HALO_GLIMMER_DENSE_FA4``), the MLP
+on the fused GLU, each layer as three autograd functions (``HALO_GLIMMER_LAYER_FUNCTIONS``) and the training head on a
+chunked fused cross-entropy (``HALO_GLIMMER_FUSED_HEAD``). Upstream's forwards are the reference and the fallback."""
 
 from __future__ import annotations
 
 import functools
 import logging
+from typing import NamedTuple
 
 import torch
 from torch import nn
@@ -20,9 +21,10 @@ from halo.kernels.sandwich_norm import centered_rms_norm, norm_residual, norm_re
 from halo.kernels.sigmoid_gate import sigmoid_gate, warm_sigmoid_gate_kernels
 from halo.log import warn_once
 from halo.models.attention.selection import flash_attention_deterministic, flash_kernel
+from halo.models.families.muse_glimmer_layer import AttentionInputsFunction, AttentionOutputFunction, MlpOutputFunction
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
-from halo.models.lora_forward import shared_input_linears
+from halo.models.lora_forward import SharedInputPlan, resolve_shared_input_plan, shared_input_linears
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
 
@@ -51,6 +53,11 @@ def uses_glimmer_fused_head() -> bool:
 def uses_glimmer_dense_fa4() -> bool:
     """Read per call, so a test or an A/B toggles without reinstalling."""
     return env_flag("HALO_GLIMMER_DENSE_FA4", True)
+
+
+def uses_glimmer_layer_functions() -> bool:
+    """Read per call, so a test or an A/B toggles without reinstalling."""
+    return env_flag("HALO_GLIMMER_LAYER_FUNCTIONS", True)
 
 
 def _has_hooks(module: nn.Module) -> bool:
@@ -129,34 +136,6 @@ def is_qk_norm_fusable(attention: nn.Module, hidden_states: torch.Tensor, cache=
     return _fusable(_attention_reason(attention, hidden_states, cache), "attention")
 
 
-def _build_forward(original):
-    @functools.wraps(original)
-    def forward(
-        self, hidden_states, position_embeddings=None, attention_mask=None, position_ids=None, cache=None, **kwargs
-    ):
-        if not is_sandwich_norm_fusable(self, hidden_states):
-            return original(self, hidden_states, position_embeddings, attention_mask, position_ids, cache, **kwargs)
-        norm = self.input_layernorm
-        attention_input = centered_rms_norm(hidden_states, norm.weight, norm.eps)
-        attention_output, _ = self.self_attn(
-            hidden_states=attention_input,
-            position_embeddings=position_embeddings,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            cache=cache,
-            **kwargs,
-        )
-        post, pre = self.post_attention_layernorm, self.pre_feedforward_layernorm
-        residual, mlp_input = norm_residual_norm(
-            attention_output, hidden_states, post.weight, post.eps, pre.weight, pre.eps
-        )
-        norm = self.post_feedforward_layernorm
-        return norm_residual(self.mlp(mlp_input), residual, norm.weight, norm.eps)
-
-    setattr(forward, _FORWARD_ATTR, True)
-    return forward
-
-
 def _try_direct_fa4(
     attention: nn.Module,
     query: torch.Tensor,
@@ -213,6 +192,28 @@ def _try_direct_fa4(
     return out[0] if isinstance(out, tuple) else out
 
 
+def _attend(attention: nn.Module, query, key, value, attention_mask, kwargs: dict) -> tuple:
+    """``(output, weights)`` of the attention over ``[batch, tokens, heads, head_dim]`` query, key and value, on FA4's
+    dense kernel where :func:`_try_direct_fa4` serves the call, else on the configured interface."""
+    attn_output = _try_direct_fa4(attention, query, key, value, attention_mask, kwargs)
+    if attn_output is not None:
+        return attn_output, None
+    attention_interface = modeling_muse_glimmer.ALL_ATTENTION_FUNCTIONS.get_interface(
+        attention.config._attn_implementation, modeling_muse_glimmer.eager_attention_forward
+    )
+    return attention_interface(
+        attention,
+        query.transpose(1, 2),
+        key.transpose(1, 2),
+        value.transpose(1, 2),
+        attention_mask,
+        dropout=attention.attention_dropout if attention.training else 0.0,
+        scaling=attention.scaling,
+        sliding_window=attention.sliding_window,
+        **kwargs,
+    )
+
+
 def _build_attention_forward(original):
     @functools.wraps(original)
     def forward(self, hidden_states, position_embeddings=None, attention_mask=None, cache=None, **kwargs):
@@ -232,24 +233,7 @@ def _build_attention_forward(original):
         query = qk_norm_rope(projections[0].view(hidden_shape), eps, self.qk_scale_factor, cos, sin)
         key = qk_norm_rope(projections[1].view(hidden_shape), eps, None, cos, sin)
         value = projections[2].view(hidden_shape)
-        attn_output = _try_direct_fa4(self, query, key, value, attention_mask, kwargs)
-        if attn_output is not None:
-            attn_weights = None
-        else:
-            attention_interface = modeling_muse_glimmer.ALL_ATTENTION_FUNCTIONS.get_interface(
-                self.config._attn_implementation, modeling_muse_glimmer.eager_attention_forward
-            )
-            attn_output, attn_weights = attention_interface(
-                self,
-                query.transpose(1, 2),
-                key.transpose(1, 2),
-                value.transpose(1, 2),
-                attention_mask,
-                dropout=self.attention_dropout if self.training else 0.0,
-                scaling=self.scaling,
-                sliding_window=self.sliding_window,
-                **kwargs,
-            )
+        attn_output, attn_weights = _attend(self, query, key, value, attention_mask, kwargs)
         attn_output = attn_output.reshape(*input_shape, -1)
         gate = projections[3] if len(projections) == 4 else self.gate_proj(hidden_states)
         attn_output = sigmoid_gate(attn_output, gate)
@@ -301,6 +285,89 @@ def patch_muse_glimmer_mlp() -> None:
         return
     verify_upstream_parameters(mlp_cls.forward, ("self", "x"), "patch_muse_glimmer_mlp")
     patch_layer_forward(mlp_cls, _build_mlp_forward(mlp_cls.forward))
+
+
+class _LayerPlan(NamedTuple):
+    attention_inputs: SharedInputPlan
+    o_proj: SharedInputPlan
+    mlp_inputs: SharedInputPlan
+    down_proj: SharedInputPlan
+
+
+def _layer_plan(layer: nn.Module, hidden_states: torch.Tensor, cache) -> _LayerPlan | None:
+    """The linears' plans when the layer runs as :mod:`halo.models.families.muse_glimmer_layer`'s three functions, or
+    ``None`` where a part of it cannot: a hooked attention or MLP, trainable norms, attention dropout, the q/k kernel or
+    a fused GLU refusing, or a linear the shared-input path does not take. ``hidden_states`` stands in for every
+    linear's input, which shares its dtype and device."""
+    attention, mlp = layer.self_attn, layer.mlp
+    if not uses_glimmer_layer_functions() or _has_hooks(attention) or _has_hooks(mlp):
+        return None
+    if any(getattr(layer, name).weight.requires_grad for name in _NORMS):
+        return None
+    if attention.training and attention.attention_dropout > 0:
+        return None
+    if not is_qk_norm_fusable(attention, hidden_states, cache) or _glu_combine(mlp) is None:
+        return None
+    plans = (
+        resolve_shared_input_plan(
+            hidden_states, (attention.q_proj, attention.k_proj, attention.v_proj, attention.gate_proj)
+        ),
+        resolve_shared_input_plan(hidden_states, (attention.o_proj,)),
+        resolve_shared_input_plan(hidden_states, (mlp.gate_proj, mlp.up_proj)),
+        resolve_shared_input_plan(hidden_states, (mlp.down_proj,)),
+    )
+    return None if any(plan is None for plan in plans) else _LayerPlan(*plans)
+
+
+def _run_layer_functions(layer, plan: _LayerPlan, hidden_states, position_embeddings, attention_mask, kwargs):
+    attention, mlp = layer.self_attn, layer.mlp
+    input_shape = hidden_states.shape[:-1]
+    cos, sin = (None, None) if position_embeddings is None else position_embeddings
+    norm = layer.input_layernorm
+    spec = (norm.weight, norm.eps, plan.attention_inputs, attention.qk_norm.eps, attention.qk_scale_factor, cos, sin,
+            (*input_shape, -1, attention.head_dim))  # fmt: skip
+    query, key, value, gate = AttentionInputsFunction.apply(hidden_states, spec, *plan.attention_inputs.tensors)
+    attn_output, _ = _attend(attention, query, key, value, attention_mask, kwargs)
+    post, pre = layer.post_attention_layernorm, layer.pre_feedforward_layernorm
+    spec = (plan.o_proj, post.weight, post.eps, pre.weight, pre.eps, plan.mlp_inputs)
+    residual, mlp_gate, mlp_up = AttentionOutputFunction.apply(
+        attn_output, gate, hidden_states, spec, *plan.o_proj.tensors, *plan.mlp_inputs.tensors
+    )
+    norm = layer.post_feedforward_layernorm
+    spec = (plan.down_proj, norm.weight, norm.eps)
+    return MlpOutputFunction.apply(_glu_combine(mlp)(mlp_gate, mlp_up), residual, spec, *plan.down_proj.tensors)
+
+
+def _build_forward(original):
+    @functools.wraps(original)
+    def forward(
+        self, hidden_states, position_embeddings=None, attention_mask=None, position_ids=None, cache=None, **kwargs
+    ):
+        if not is_sandwich_norm_fusable(self, hidden_states):
+            return original(self, hidden_states, position_embeddings, attention_mask, position_ids, cache, **kwargs)
+        plan = _layer_plan(self, hidden_states, cache)
+        if plan is not None:
+            kwargs = {"position_ids": position_ids, **kwargs}
+            return _run_layer_functions(self, plan, hidden_states, position_embeddings, attention_mask, kwargs)
+        norm = self.input_layernorm
+        attention_input = centered_rms_norm(hidden_states, norm.weight, norm.eps)
+        attention_output, _ = self.self_attn(
+            hidden_states=attention_input,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            **kwargs,
+        )
+        post, pre = self.post_attention_layernorm, self.pre_feedforward_layernorm
+        residual, mlp_input = norm_residual_norm(
+            attention_output, hidden_states, post.weight, post.eps, pre.weight, pre.eps
+        )
+        norm = self.post_feedforward_layernorm
+        return norm_residual(self.mlp(mlp_input), residual, norm.weight, norm.eps)
+
+    setattr(forward, _FORWARD_ATTR, True)
+    return forward
 
 
 def patch_muse_glimmer_decoder_layer() -> None:

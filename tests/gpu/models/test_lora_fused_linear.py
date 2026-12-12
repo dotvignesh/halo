@@ -21,6 +21,8 @@ from tests.common.tiny_models import TINY_MUSE_GLIMMER_FAMILY
 
 KNOB = "HALO_LORA_FUSED_LINEAR"
 SHARED_KNOB = "HALO_LORA_SHARED_INPUT"
+# The model checks hold Glimmer's modular forward, whose linears are called; its layer functions have their own test.
+LAYER_KNOB = "HALO_GLIMMER_LAYER_FUNCTIONS"
 # An output or gradient holds under this or ``STOCK_ERROR_RATIO`` times what PEFT's form loses at the same dtype
 # against fp64, whichever is larger.
 FLOORS = {torch.float32: 2e-6, torch.bfloat16: 2e-3}
@@ -296,9 +298,13 @@ def _loss_and_grads(model, mode: str):
         return fused
 
     lora_forward._fused_adapter = counted
-    group = lora_forward._SharedInputLinears.apply
+    group = lora_forward.SharedInputLinearsFunction.apply
     try:
-        with knob(mode), mock.patch.object(lora_forward._SharedInputLinears, "apply", side_effect=group) as groups:
+        with (
+            knob(mode),
+            knob("0", LAYER_KNOB),
+            mock.patch.object(lora_forward.SharedInputLinearsFunction, "apply", side_effect=group) as groups,
+        ):
             torch.manual_seed(5)  # The adapters' dropout draws the same masks on both paths.
             loss = model(input_ids=ids, labels=ids, use_cache=False).loss
             loss.backward()

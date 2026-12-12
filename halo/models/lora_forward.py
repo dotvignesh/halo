@@ -130,7 +130,7 @@ def uses_lora_shared_input() -> bool:
     return env_flag("HALO_LORA_SHARED_INPUT", True)
 
 
-class _SharedInputLinears(torch.autograd.Function):
+class SharedInputLinearsFunction(torch.autograd.Function):
     """Frozen linears reading one ``x``, each ``x @ weight.T`` plus, where it holds an adapter, ``scaling * dropout(x)
     @ lora_a.T @ lora_b.T``, with ``x``'s gradient accumulated in one buffer. ``plan`` holds ``(adapted, scaling, p)``
     per linear and ``tensors`` its ``weight`` and, where adapted, ``lora_a`` and ``lora_b``."""
@@ -215,10 +215,17 @@ def _shared_input_member(module: nn.Module, x: torch.Tensor) -> tuple | None:
     return None
 
 
-def shared_input_linears(x: torch.Tensor, linears: tuple[nn.Module, ...]) -> tuple[torch.Tensor, ...] | None:
-    """Each of ``linears`` applied to ``x`` in order, as one autograd function whose backward sums ``x``'s gradient in
-    place instead of in autograd's separate adds, behind ``HALO_LORA_SHARED_INPUT``. ``None`` unless every linear is a
-    LoRA layer the fused path takes or a plain frozen linear; the caller then calls each one."""
+class SharedInputPlan(NamedTuple):
+    """What :class:`SharedInputLinearsFunction` takes after ``x``: ``(adapted, scaling, p)`` per linear, and each
+    linear's ``weight`` and, where adapted, ``lora_a`` and ``lora_b``."""
+
+    plan: tuple[tuple[bool, float, float], ...]
+    tensors: tuple[torch.Tensor, ...]
+
+
+def resolve_shared_input_plan(x: torch.Tensor, linears: tuple[nn.Module, ...]) -> SharedInputPlan | None:
+    """The plan that runs ``linears`` on ``x`` as one function, behind ``HALO_LORA_SHARED_INPUT``, or ``None`` unless
+    every linear is a LoRA layer the fused path takes or a plain frozen linear."""
     if not uses_lora_shared_input() or not x.is_cuda or x.numel() == 0:
         return None
     if torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") != x.dtype:
@@ -230,7 +237,17 @@ def shared_input_linears(x: torch.Tensor, linears: tuple[nn.Module, ...]) -> tup
             return None
         plan.append(member[0])
         tensors += member[1]
-    return _SharedInputLinears.apply(x, tuple(plan), *tensors)
+    return SharedInputPlan(tuple(plan), tuple(tensors))
+
+
+def shared_input_linears(x: torch.Tensor, linears: tuple[nn.Module, ...]) -> tuple[torch.Tensor, ...] | None:
+    """Each of ``linears`` applied to ``x`` in order, as one autograd function whose backward sums ``x``'s gradient in
+    place instead of in autograd's separate adds. ``None`` where :func:`resolve_shared_input_plan` refuses; the caller
+    then calls each linear."""
+    resolved = resolve_shared_input_plan(x, linears)
+    if resolved is None:
+        return None
+    return SharedInputLinearsFunction.apply(x, resolved.plan, *resolved.tensors)
 
 
 def _build_forward(original):

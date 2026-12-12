@@ -44,7 +44,7 @@ def _bwd_kernel(x_ptr, gate_ptr, dout_ptr, dx_ptr, dgate_ptr, rows, width, BLOCK
     tl.store(dgate_ptr + off, (dout * x * sig * (1.0 - sig)).to(dtype), mask=mask)
 
 
-class _SigmoidGate(torch.autograd.Function):
+class SigmoidGateFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         if x.shape != gate.shape or x.dtype != gate.dtype:
@@ -77,7 +77,7 @@ class _SigmoidGate(torch.autograd.Function):
 def sigmoid_gate(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     """``x * sigmoid(gate)`` in one Triton kernel per direction, rounding sigmoid to ``x``'s dtype in forward as eager
     ``x * torch.sigmoid(gate)`` does."""
-    return _SigmoidGate.apply(x, gate)
+    return SigmoidGateFunction.apply(x, gate)
 
 
 def warm_sigmoid_gate_kernels(device: torch.device, dtype: torch.dtype, width: int) -> None:
