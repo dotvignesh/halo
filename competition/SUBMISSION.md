@@ -19,12 +19,13 @@ On the GPU, Muse Glimmer 30B's LoRA step ran eager fp32 norms and unfused elemen
 host's Python and autograd work set the pace. Triton kernels now run the sandwich norms
 (`halo/kernels/sandwich_norm.py`), the q/k norm with query scale and rotary (`qk_norm_rope.py`) and the attention's
 sigmoid gate (`sigmoid_gate.py`). A chunked `lm_head` and cross-entropy kernel (`fused_head_ce.py`) never builds the
-`[tokens, vocab]` logits. The MLP runs on Halo's fused GLU kernel, and one-document rows run on FA4's dense kernel.
+`[tokens, vocab]` logits. The MLP runs on Halo's fused GLU kernel, and single-span batch-1 rows run on FA4's dense
+kernel.
 
 For the host, LoRA linears that share an input run as one autograd function (`halo/models/lora_forward.py`). Each
 decoder layer runs as three (`halo/models/families/muse_glimmer_layer.py`), and module walks come from a cache
-(`halo/models/module_walks.py`). Every path has a `HALO_` switch, on by default, and a GPU test against the eager or
-fp64 reference. When a path cannot serve a layer, it hands the layer to upstream's forward.
+(`halo/models/module_walks.py`). Every path has a `HALO_` switch, on by default, its own eligibility checks with a
+fallback to the slower path, and a test against the eager or fp64 reference.
 
 ## Result
 
@@ -47,11 +48,12 @@ every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band and
 | 16k, batch 3 | 4,454.6 | 6,589.3 | 220.0 / 109.2 |
 | 32k, batch 1 (also the largest batch) | 4,341.8 | 6,342.1 | 165.9 / 92.0 |
 
-The kit prints the step-1 gradient norm without judging it. Ours runs higher at 8k and longer, batch 1 (8k 1.0 to
-1.6, 16k 1.1 to 2.2, 32k 1.0 to 1.7). We traced it to the q/k kernel's one-warp launch for the two-head key. One
-warp and four round a few tokens per thousand one bf16 step apart, at the same distance from fp64 (output 2.61e-3,
-gradient 1.66e-3). The step-1 loss matches. This model's long-context norm swings with rounding: the base's own code
-logged step-2 norms from 0.61 to 1.64 across three repeats at 32k in our A/A run.
+The kit prints the step-1 gradient norm without judging it. Ours runs higher at batch 1 from 8k up (8k 0.97 to
+1.59, 16k 1.09 to 2.22, 32k 0.99 to 1.70). A bisect at 8k batch 1 traced it to the q/k kernel's one-warp launch for
+the two-head key. One warp and four round a few tokens per thousand one bf16 step apart, with the same relative L2
+error against fp64 (output 2.61e-3, gradient 1.66e-3). The step-1 loss passes the kit's check. This model's
+long-context norm swings with rounding: the base's own code logged step-2 norms of 1.64, 0.71 and 0.61 across three
+repeats at 32k in our A/A run.
 
 Files: `competition/artifacts/final-70e149f0/` (`result.json`, `report.txt`, `driver.log`).
 
@@ -71,11 +73,11 @@ Nothing beyond Halo at `base_commit`.
 
 ## Limits
 
-We measured one row: Muse Glimmer 30B, LoRA, one B300, bf16, 1k to 32k tokens. The multi-GPU recipes (FSDP2, TP,
-CP, PP) load the same paths, and we did not measure them. The fused head logs `mean_token_accuracy` and no entropy,
-as Liger's fused loss does. The fast paths step aside to upstream's forward for hooked attention or MLP modules,
-trainable norms, attention dropout and packed multi-document rows. The 1k batch-1 point is host-bound, so its gain
-moves with the host CPU; the final run's host was slower than the A/A run's.
+We measured one row: Muse Glimmer 30B, LoRA, one B300, bf16, 1k to 32k tokens. Multi-GPU recipes (FSDP2, TP, CP,
+PP) can take other paths, and we did not measure them. The fused head logs `mean_token_accuracy` and no entropy,
+as Liger's fused loss does. Each fast path has its own eligibility checks and falls back to the slower path for
+calls it cannot serve, such as hooked modules, trainable norms or attention dropout. The 1k batch-1 point is
+host-bound, so its gain moves with the host CPU; the final run's host was slower than the A/A run's.
 
 ## Acknowledgment
 
