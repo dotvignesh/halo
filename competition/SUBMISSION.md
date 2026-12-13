@@ -51,9 +51,9 @@ every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band and
 The kit prints each side's median step-1 gradient norm without judging it. Ours runs higher at batch 1 from 8k up (8k
 0.97 to 1.59, 16k 1.09 to 2.22, 32k 0.99 to 1.70). A bisect at 8k batch 1 traced it to the q/k kernel's one-warp
 launch for the two-head key. One warp and four round a few tokens per thousand one bf16 step apart, with the same
-relative L2 error against fp64 (output 2.61e-3, gradient 1.66e-3). The step-1 loss passes the kit's check. The norm
-also varies between runs of identical code: our notes from the A/A run's recordings put the base's step-2 norms at 32k
-at 1.64, 0.71 and 0.61 across three repeats.
+relative L2 error against fp64 (output 2.61e-3, gradient 1.66e-3). The step-1 loss passes the kit's check. From step 2
+on the runs agree: each launch's median norm over steps 2 to 25 falls inside the base repeats' spread at 8k and 32k
+batch 1 (32k: 0.28 to 0.33 against 0.26 to 0.40) and a little wider at 16k (0.33 to 0.42 against 0.34 to 0.36).
 
 Files: `competition/artifacts/final-70e149f0/` (`result.json`, `report.txt`, `driver.log`).
 
